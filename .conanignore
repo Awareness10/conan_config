@@ -1,4 +1,5 @@
 README.md
+BACKLOG.md
 .git*
 # Patterns match file paths (fnmatch), so folders need a trailing /*
 .ruff_cache/*

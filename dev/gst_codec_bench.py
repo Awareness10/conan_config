@@ -9,8 +9,9 @@ Every codec encodes the same raw NV12 clip (NVENC/NVDEC's native format) at the
 same bitrate(s). For each run:
 - encode: speed, CPU time, peak RSS, NVENC/GPU utilization, GPU memory, bitrate
 - decode: speed (frames stay in GPU memory), CPU, NVDEC utilization, GPU memory
-- quality: PSNR (Y and YUV 6:1:1) of the decoded frames against the clip, and SSIM
-  when an ffmpeg is on PATH (ffmpeg/*:programs=True, see below)
+- quality: PSNR (Y and YUV 6:1:1) of the decoded frames against the clip, plus SSIM
+  and XPSNR (luma, perceptually weighted) when an ffmpeg is on PATH
+  (ffmpeg/*:programs=True, see below)
 
 Speed comes from GStreamer's own "Execution ended after" time, which leaves out
 process start and CUDA initialization. Utilization and the run's GPU memory come
@@ -83,6 +84,7 @@ class Result:
     psnr_y: float = 0.0
     psnr_yuv: float = 0.0
     ssim: float | None = None  # all planes; None without ffmpeg
+    xpsnr: float | None = None  # luma, dB; None without ffmpeg
 
 
 class GpuSampler:
@@ -228,18 +230,21 @@ def timed(args, source, sink, nvml, handle):
     return sorted(runs, key=lambda r: r.seconds)[len(runs) // 2], args.frames * loops
 
 
-def ssim(ref_path, dec_path, width, height):
-    """SSIM over all planes, from ffmpeg's ssim filter (None without ffmpeg)."""
+def ffmpeg_metrics(ref_path, dec_path, width, height):
+    """(SSIM over all planes, XPSNR of luma in dB) from ffmpeg's ssim and xpsnr
+    filters, in one pass; (None, None) without ffmpeg."""
     if not shutil.which("ffmpeg"):
-        return None
+        return None, None
     raw = ["-f", "rawvideo", "-pix_fmt", "nv12", "-s", f"{width}x{height}", "-i"]
+    graph = "[0:v]split[d1][d2];[1:v]split[r1][r2];[d1][r1]ssim;[d2][r2]xpsnr"
     cmd = ["ffmpeg", "-hide_banner", "-nostats", *raw, str(dec_path), *raw]
-    cmd += [str(ref_path), "-lavfi", "[0:v][1:v]ssim", "-f", "null", "-"]
+    cmd += [str(ref_path), "-lavfi", graph, "-f", "null", "-"]
     out = subprocess.run(cmd, capture_output=True, text=True, check=False).stderr
-    m = re.search(r"SSIM .* All:([\d.]+)", out)
-    if not m:
-        raise RuntimeError(f"ffmpeg ssim failed:\n{out}")
-    return float(m[1])
+    ssim = re.search(r"SSIM .* All:([\d.]+|inf)", out)
+    xpsnr = re.search(r"XPSNR\s+y:\s*([\d.]+|inf)", out)
+    if not (ssim and xpsnr):
+        raise RuntimeError(f"ffmpeg ssim/xpsnr failed:\n{out}")
+    return float(ssim[1]), float(xpsnr[1])
 
 
 def bench(args, codec, bitrate, ref, work, nvml, handle):
@@ -265,7 +270,7 @@ def bench(args, codec, bitrate, ref, work, nvml, handle):
             f"{stream} ! {dec} ! video/x-raw,format=NV12 ! filesink location={out}"
         )
         result.psnr_y, result.psnr_yuv = psnr(ref, out, args.width, args.height)
-        result.ssim = ssim(ref, out, args.width, args.height)
+        result.ssim, result.xpsnr = ffmpeg_metrics(ref, out, args.width, args.height)
         out.unlink()
 
     # Timed runs: no muxing or file writing; decoded frames stay in GPU memory.
@@ -286,7 +291,8 @@ def bench(args, codec, bitrate, ref, work, nvml, handle):
 
 def print_table(results):
     head = (
-        f"{'codec':<5} {'kbps':>6} {'actual':>7} {'PSNR-Y':>7} {'YUV':>6} {'SSIM':>6} | "
+        f"{'codec':<5} {'kbps':>6} {'actual':>7} {'PSNR-Y':>7} {'YUV':>6} {'SSIM':>6} "
+        f"{'XPSNR':>6} | "
         f"{'enc fps':>8} {'CPU%':>5} {'NVENC%':>6} {'GPU MB':>6} | "
         f"{'dec fps':>8} {'CPU%':>5} {'NVDEC%':>6} {'GPU MB':>6}"
     )
@@ -297,7 +303,8 @@ def print_table(results):
         print(
             f"{r.codec:<5} {r.bitrate_kbps:>6} {r.actual_kbps:>7.0f} "
             f"{r.psnr_y:>7.2f} {r.psnr_yuv:>6.2f} "
-            f"{'-' if r.ssim is None else f'{r.ssim:.4f}':>6} | "
+            f"{'-' if r.ssim is None else f'{r.ssim:.4f}':>6} "
+            f"{'-' if r.xpsnr is None else f'{r.xpsnr:.2f}':>6} | "
             f"{r.encode_fps:>8.0f} {100 * e.cpu / e.seconds:>5.0f} "
             f"{e.enc_util:>6.0f} {e.gpu_mem_mb:>6.0f} | "
             f"{r.decode_fps:>8.0f} {100 * d.cpu / d.seconds:>5.0f} "
@@ -339,7 +346,9 @@ def main():
         default=2.0,
         help="timed runs repeat the clip to last at least this long (NVML needs ~1 s+)",
     )
-    p.add_argument("--no-quality", action="store_true", help="skip the PSNR/SSIM pass")
+    p.add_argument(
+        "--no-quality", action="store_true", help="skip the PSNR/SSIM/XPSNR pass"
+    )
     p.add_argument(
         "--workdir", help="for the clip and outputs (default: a temporary folder)"
     )
@@ -378,7 +387,8 @@ def main():
         source = args.input or f"videotestsrc pattern={args.pattern} (synthetic)"
         print(f"GPU: {gpu}, driver {driver}")
         if not args.no_quality:
-            print(f"SSIM: {shutil.which('ffmpeg') or 'no ffmpeg on PATH, skipped'}")
+            ffmpeg = shutil.which("ffmpeg") or "no ffmpeg on PATH, skipped"
+            print(f"SSIM/XPSNR: {ffmpeg}")
         print(
             f"Clip: {source}, {args.width}x{args.height} @ {args.fps} fps, "
             f"{args.frames} frames; preset {args.preset}, rc {args.rc}, "

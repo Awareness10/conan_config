@@ -6,6 +6,7 @@ Example Conan 2 configuration repo for testing `conan config install`.
 
 | Path | Purpose |
 |------|---------|
+| `BACKLOG.md` | Planned work, ordered by benefit; not installed |
 | `global.conf` | Global conf (default profiles, Ninja generator, parallel downloads) |
 | `remotes.json` | Remotes: `conancenter` + a disabled placeholder internal remote |
 | `settings_user.yml` | Adds `os.Linux.distro` sub-setting |
@@ -339,9 +340,10 @@ H.264 transcode, synthetic test clip, `fakesink sync=false`):
 **Benchmark:** `dev/gst_codec_bench.py` encodes the same clip with
 `nvh264enc`, `nvh265enc` and `nvav1enc` at the same bitrate(s), then decodes it with
 the matching `nv*dec`. It reports encode/decode fps, CPU, NVENC/NVDEC utilization
-and the run's GPU memory (NVML), the actual bitrate, and PSNR and SSIM against the
-clip. SSIM uses FFmpeg's `ssim` filter, so it needs the `ffmpeg` tool from the local
-recipe on PATH, as below; the header prints which `ffmpeg` it used:
+and the run's GPU memory (NVML), the actual bitrate, and PSNR, SSIM and XPSNR
+against the clip. SSIM and XPSNR use FFmpeg's `ssim` and `xpsnr` filters, so they
+need the `ffmpeg` tool from the local recipe on PATH, as below; the header prints
+which `ffmpeg` it used:
 
 ```bash
 conan install --requires=gst-plugins/1.28.9 --requires=ffmpeg/9.0.2 \
