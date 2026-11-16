@@ -57,21 +57,15 @@ static int rtsp_loopback(void) {
     return frames == 5;
 }
 
-/* Runs a pipeline through elements from base and good, pulls the result
- * through appsink, checks elements from bad, streams over RTSP with gst-rtsp-server,
- * and reports what the nvcodec plugin registered. */
-int main(int argc, char **argv) {
-    gst_init(NULL, NULL);
-    printf("%s\n", gst_version_string());
-
+/* Runs a pipeline that ends in "appsink name=sink" to EOS; returns the buffer count
+ * (-1 if it doesn't parse). */
+static int run_pipeline(const char *desc) {
     GError *err = NULL;
-    GstElement *pipeline = gst_parse_launch(
-        "videotestsrc num-buffers=10 ! videoconvertscale ! video/x-raw,width=64,height=48 "
-        "! videoflip method=clockwise ! y4menc ! appsink name=sink",
-        &err);
+    GstElement *pipeline = gst_parse_launch(desc, &err);
     if (!pipeline) {
         fprintf(stderr, "pipeline: %s\n", err->message);
-        return 1;
+        g_error_free(err);
+        return -1;
     }
     GstAppSink *sink = GST_APP_SINK(gst_bin_get_by_name(GST_BIN(pipeline), "sink"));
     gst_element_set_state(pipeline, GST_STATE_PLAYING);
@@ -84,6 +78,20 @@ int main(int argc, char **argv) {
     gst_element_set_state(pipeline, GST_STATE_NULL);
     gst_object_unref(sink);
     gst_object_unref(pipeline);
+    return buffers;
+}
+
+/* Runs a pipeline through elements from base and good, pulls the result
+ * through appsink, checks elements from bad, streams over RTSP with gst-rtsp-server,
+ * round-trips through FFmpeg with gst-libav (argv[2]), and reports what the nvcodec
+ * plugin registered (argv[1]). */
+int main(int argc, char **argv) {
+    gst_init(NULL, NULL);
+    printf("%s\n", gst_version_string());
+
+    int buffers = run_pipeline(
+        "videotestsrc num-buffers=10 ! videoconvertscale ! video/x-raw,width=64,height=48 "
+        "! videoflip method=clockwise ! y4menc ! appsink name=sink");
     printf("pulled %d buffers\n", buffers);
 
     /* h264parse (bad) and rtph264pay (good): what an nvh264enc pipeline needs. */
@@ -101,6 +109,15 @@ int main(int argc, char **argv) {
 
     if (!rtsp_loopback())
         ok = 0;
+
+    if (argc > 2 && strcmp(argv[2], "True") == 0) {
+        /* gst-libav: encode and decode with FFmpeg's own MPEG-4 codec. */
+        int frames = run_pipeline("videotestsrc num-buffers=10 ! video/x-raw,width=64,height=48 "
+                                  "! avenc_mpeg4 ! avdec_mpeg4 ! appsink name=sink");
+        printf("libav round trip: %d frames\n", frames);
+        if (frames != 10)
+            ok = 0;
+    }
 
     if (argc > 1 && strcmp(argv[1], "True") == 0) {
         /* The plugin must load; its encoders only register with an NVIDIA driver. */

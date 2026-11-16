@@ -199,12 +199,12 @@ in the [conan-dev](../conan-dev) sandbox.
 
 ## GStreamer: `gst-plugins`
 
-One package holds GStreamer core plus gst-plugins-base, -good, -bad and
-gst-rtsp-server, built from the five official tarballs on
+One package holds GStreamer core plus gst-plugins-base, -good, -bad,
+gst-rtsp-server and optionally gst-libav, built from the official tarballs on
 <https://gstreamer.freedesktop.org/src/>. They're
 unpacked as Meson subprojects of a two-line parent project, the way the GStreamer
 monorepo builds them: one configure, one build, and the modules always have the
-same version. Bumping it means a new `conandata.yml` entry with five URLs and hashes.
+same version. Bumping it means a new `conandata.yml` entry with six URLs and hashes.
 
 ```bash
 conan create index/recipes/gst-plugins/all --version 1.28.9 --build=missing
@@ -223,6 +223,7 @@ its Meson option to `PLUGINS`, plus a requirement if it needs one.
 | `with_gl` | `True` | gst-gl (`glimagesink`, ...), CUDA ↔ GL interop | EGL, GL, GLES from the system (libglvnd) |
 | `with_nvcodec` | `True` | `nvh264enc`, `nvh265enc`, `nvh264dec`, ..., `cudaupload`, `cudaconvert` | nothing at build time |
 | `with_v4l2` | `True` | `v4l2src`, V4L2 encoders/decoders | kernel headers |
+| `with_libav` | `False` | gst-libav: `avdec_h264`, `avdec_aac`, `avenc_mpeg4`, `avdemux_*`, ... | FFmpeg from ConanCenter (built from source) |
 
 GLib and zlib come from ConanCenter. GLib has to be shared (`glib/*:shared=True`
 is the default here), because the plugins and the libraries must share one GLib
@@ -243,6 +244,15 @@ on `auto`, so it uses the machine's gobject-introspection, whose scanner crashed
 the system's gvfs modules. Profiles that don't include `base` (e.g. a cross
 profile) need the same line if gobject-introspection is installed on the build
 machine.
+
+**libav** (`-o "gst-plugins/*:with_libav=True"`) adds gst-libav, built on
+ConanCenter's ffmpeg. That ffmpeg is configured in `FFMPEG_OPTIONS` in the
+`conanfile.py`: LGPL only (no x264/x265/postproc, no non-free fdk-aac), with no
+system libraries (ALSA, PulseAudio, VA-API, VDPAU, X11) and no external codec
+libraries or OpenSSL. FFmpeg's own decoders still cover H.264, HEVC, VP8/9, AAC,
+MP3, Opus and Vorbis. Override any of it in a profile, e.g.
+`ffmpeg/*:with_libdav1d=True` for software AV1 decoding. The option is off by default: FFmpeg is a long
+build, and its H.264/HEVC/AAC codecs are patent-encumbered in some countries.
 
 **nvcodec** needs no CUDA SDK. It loads `libcuda.so` and `libnvidia-encode.so`
 at runtime, and its encoders and decoders register only when the NVIDIA driver

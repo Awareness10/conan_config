@@ -24,7 +24,7 @@ class TestPackageConan(ConanFile):
     def test(self):
         if not can_run(self):
             return
-        nvcodec = str(self.dependencies[self.tested_reference_str].options.with_nvcodec)
+        options = self.dependencies[self.tested_reference_str].options
         test = os.path.join(self.cpp.build.bindir, "test_package")
-        self.run(f"{test} {nvcodec}", env="conanrun")
+        self.run(f"{test} {options.with_nvcodec} {options.with_libav}", env="conanrun")
         self.run("gst-inspect-1.0 --version", env="conanrun")

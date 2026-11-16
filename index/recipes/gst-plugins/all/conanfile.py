@@ -19,6 +19,9 @@ MODULES = (
     "gst-plugins-bad",
     "gst-rtsp-server",
 )
+# Built only with with_libav (FFmpeg). Its tarball is always downloaded: the source
+# folder can't depend on options. The parent project's "libav" option picks it up.
+LIBAV = "gst-libav"
 
 # fmt: off
 # Plugins built without any optional dependency. Everything else is off: the build
@@ -55,6 +58,21 @@ SYSTEM_PC = {
     "with_x11": ("x11", "x11-xcb", "xext"),
     "with_gl": ("egl", "gl", "glesv2", "glx", "opengl"),
 }
+# FFmpeg for with_libav, LGPL only and self-contained: no GPL (x264, x265, postproc),
+# no non-free fdk-aac, no system libraries (ALSA, PulseAudio, VA-API, VDPAU, X11),
+# no external codec libraries or OpenSSL. FFmpeg's own decoders cover H.264, HEVC,
+# VP8/9, AAC, MP3, Opus, Vorbis, ... Consumers can override any of these.
+FFMPEG_OPTIONS = {
+    "shared": True, "avdevice": False, "postproc": False, "with_programs": False,
+    "with_ssl": False, "with_bzip2": False, "with_lzma": False,
+    "with_libiconv": False, "with_freetype": False, "with_openjpeg": False,
+    "with_openh264": False, "with_opus": False, "with_vorbis": False,
+    "with_libx264": False, "with_libx265": False, "with_libvpx": False,
+    "with_libmp3lame": False, "with_libfdk_aac": False, "with_libwebp": False,
+    "with_libalsa": False, "with_pulse": False, "with_vaapi": False,
+    "with_vdpau": False, "with_xcb": False, "with_xlib": False,
+    "with_libsvtav1": False, "with_libaom": False, "with_libdav1d": False,
+}
 # fmt: on
 
 
@@ -80,6 +98,10 @@ class GstPluginsConan(ConanFile):
     no CUDA SDK at build time: libcuda and libnvidia-encode are loaded at runtime,
     and the elements only register when the driver provides them. With with_gl, the
     CUDA library gets GL interop, which links the GL (and X11) libraries.
+
+    with_libav adds gst-libav (avdec_h264, avenc_mpeg4, avdemux_*, ...) on FFmpeg from
+    ConanCenter, configured by FFMPEG_OPTIONS. Off by default: FFmpeg is a large
+    build, and its H.264/HEVC/AAC codecs are patent-encumbered in some countries.
     """
 
     name = "gst-plugins"
@@ -98,13 +120,16 @@ class GstPluginsConan(ConanFile):
         "with_gl": [True, False],
         "with_nvcodec": [True, False],
         "with_v4l2": [True, False],
+        "with_libav": [True, False],
     }
     default_options = {  # noqa: RUF012
         "with_x11": True,
         "with_gl": True,
         "with_nvcodec": True,
         "with_v4l2": True,
+        "with_libav": False,
         "glib/*:shared": True,
+        **{f"ffmpeg/*:{k}": v for k, v in FFMPEG_OPTIONS.items()},
     }
 
     def layout(self):
@@ -115,6 +140,8 @@ class GstPluginsConan(ConanFile):
         # include and link GLib themselves.
         self.requires("glib/[>=2.76 <3]", transitive_headers=True, transitive_libs=True)
         self.requires("zlib/[>=1.2.11 <2]")
+        if self.options.with_libav:
+            self.requires("ffmpeg/[>=7.1 <10]")
 
     def build_requirements(self):
         self.tool_requires("meson/[>=1.4 <2]")
@@ -138,7 +165,13 @@ class GstPluginsConan(ConanFile):
             self,
             os.path.join(self.source_folder, "meson.build"),
             f"project('gst-plugins', 'c', version: '{self.version}')\n"
-            f"foreach module : [{modules}]\n  subproject(module)\nendforeach\n",
+            f"foreach module : [{modules}]\n  subproject(module)\nendforeach\n"
+            f"if get_option('libav').enabled()\n  subproject('{LIBAV}')\nendif\n",
+        )
+        save(
+            self,
+            os.path.join(self.source_folder, "meson.options"),
+            "option('libav', type: 'feature', value: 'disabled')\n",
         )
 
     @property
@@ -174,6 +207,9 @@ class GstPluginsConan(ConanFile):
         tc = MesonToolchain(self)
         tc.project_options["auto_features"] = "disabled"
         tc.project_options["pkgconfig.relocatable"] = True
+        tc.project_options["libav"] = (
+            "enabled" if self.options.with_libav else "disabled"
+        )
         for module, opts in self._meson_options.items():
             tc.subproject_options[module] = [opts]
         # pkg-config searches only the generators folder: Conan's .pc files plus
@@ -237,7 +273,7 @@ class GstPluginsConan(ConanFile):
         meson.build()
 
     def package(self):
-        for module in MODULES:
+        for module in MODULES + ((LIBAV,) if self.options.with_libav else ()):
             src = os.path.join(self.source_folder, "subprojects", module)
             copy(
                 self,
@@ -323,6 +359,10 @@ class GstPluginsConan(ConanFile):
         plugins = self.cpp_info.components["plugins"]
         plugins.set_property("cmake_target_name", "GStreamer::plugins")
         plugins.requires = ["gstreamer-1.0", "zlib::zlib"]
+        if self.options.with_libav:
+            plugins.requires += [
+                f"ffmpeg::{c}" for c in ("avcodec", "avformat", "avfilter", "avutil")
+            ]
         plugins.libdirs = []
         plugins.includedirs = []
 

@@ -17,3 +17,6 @@ sources:
     gst-rtsp-server:
       url: "https://gstreamer.freedesktop.org/src/gst-rtsp-server/gst-rtsp-server-1.28.9.tar.xz"
       sha256: "b87ed564d857a226a3135bd2c42eae7b40eb64031cb9cbce124722af92cc8b9d"
+    gst-libav:
+      url: "https://gstreamer.freedesktop.org/src/gst-libav/gst-libav-1.28.9.tar.xz"
+      sha256: "4b3df21fa70972a80891d2298cf32c14a62c3db4483d545c7ac018230399186b"
