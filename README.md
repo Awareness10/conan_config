@@ -10,7 +10,7 @@ Example Conan 2 configuration repo for testing `conan config install`.
 | `remotes.json` | Remotes: `conancenter` + a disabled placeholder internal remote |
 | `settings_user.yml` | Adds `os.Linux.distro` sub-setting |
 | `profiles/` | `base`, `linux-gcc-release`, `linux-gcc-debug`, `linux-clang-release`, `windows-msvc-release`, `windows-x64-clangcl` (cross from Linux, see below), `jetson-orin` (cross for Jetson, see [GStreamer](#gstreamer-gst-plugins)) |
-| `index/recipes/` | Recipes for the Windows cross toolchain (`xwin`, `msvc-sysroot`, `llvm`, `clang-cl-cross`, `wine`), `libxml2` (2.15.x, Linux + Windows) and `gst-plugins` (GStreamer 1.28.9 + gst-rtsp-server, Linux), served as the `conan_config` remote |
+| `index/recipes/` | Recipes for the Windows cross toolchain (`xwin`, `msvc-sysroot`, `llvm`, `clang-cl-cross`, `wine`), `libxml2` (2.15.x, Linux + Windows), `gst-plugins` (GStreamer 1.28.9 + gst-rtsp-server, Linux) `ffmpeg` (9.0.2, LGPL only, Linux) and `dav1d` (1.5.4, AV1 decoder, Linux), served as the `conan_config` remote |
 | `extensions/commands/recipes/cmd_index.py` | Adds `index/` as the `conan_config` local-recipes-index remote before every conan command + `conan recipes:index` |
 | `extensions/commands/wine/cmd_run.py` | `conan wine:run app.exe [args]`: runs a Windows program with the `wine` package (Linux) |
 | `extensions/hooks/hook_check_license.py` | `pre_export` hook warning on missing `license` |
@@ -223,7 +223,7 @@ its Meson option to `PLUGINS`, plus a requirement if it needs one.
 | `with_gl` | `True` | gst-gl (`glimagesink`, ...), CUDA ↔ GL interop | EGL, GL, GLES from the system (libglvnd) |
 | `with_nvcodec` | `True` | `nvh264enc`, `nvh265enc`, `nvh264dec`, ..., `cudaupload`, `cudaconvert` | nothing at build time |
 | `with_v4l2` | `True` | `v4l2src`, V4L2 encoders/decoders | kernel headers |
-| `with_libav` | `False` | gst-libav: `avdec_h264`, `avdec_aac`, `avenc_mpeg4`, `avdemux_*`, ... | FFmpeg from ConanCenter (built from source) |
+| `with_libav` | `False` | gst-libav: `avdec_h264`, `avdec_aac`, `avenc_mpeg4`, `avdemux_*`, ... | the local `ffmpeg` recipe (see [FFmpeg](#ffmpeg-ffmpeg)) |
 
 GLib and zlib come from ConanCenter. GLib has to be shared (`glib/*:shared=True`
 is the default here), because the plugins and the libraries must share one GLib
@@ -245,14 +245,10 @@ the system's gvfs modules. Profiles that don't include `base` (e.g. a cross
 profile) need the same line if gobject-introspection is installed on the build
 machine.
 
-**libav** (`-o "gst-plugins/*:with_libav=True"`) adds gst-libav, built on
-ConanCenter's ffmpeg. That ffmpeg is configured in `FFMPEG_OPTIONS` in the
-`conanfile.py`: LGPL only (no x264/x265/postproc, no non-free fdk-aac), with no
-system libraries (ALSA, PulseAudio, VA-API, VDPAU, X11) and no external codec
-libraries or OpenSSL. FFmpeg's own decoders still cover H.264, HEVC, VP8/9, AAC,
-MP3, Opus and Vorbis. Override any of it in a profile, e.g.
-`ffmpeg/*:with_libdav1d=True` for software AV1 decoding. The option is off by default: FFmpeg is a long
-build, and its H.264/HEVC/AAC codecs are patent-encumbered in some countries.
+**libav** (`-o "gst-plugins/*:with_libav=True"`) adds gst-libav, built on the
+local [`ffmpeg`](#ffmpeg-ffmpeg) recipe (shared). The option is off by default:
+FFmpeg is a long build, and its H.264/HEVC/AAC codecs are patent-encumbered in
+some countries.
 
 **nvcodec** needs no CUDA SDK. It loads `libcuda.so` and `libnvidia-encode.so`
 at runtime, and its encoders and decoders register only when the NVIDIA driver
@@ -377,3 +373,55 @@ encoder is NVIDIA's `nvv4l2h264enc`/`nvv4l2h265enc` from L4T
 ordinary 1.x plugin that runs on this core:
 `GST_PLUGIN_PATH_1_0=/usr/lib/aarch64-linux-gnu/gstreamer-1.0`.
 `h264parse`, `rtph264pay`, `mpegtsmux` etc. still come from this package.
+
+## FFmpeg: `ffmpeg`
+
+`index/recipes/ffmpeg` builds FFmpeg's libraries (avutil, swresample, swscale,
+avcodec, avformat, avfilter) from the release tarball on <https://ffmpeg.org/releases/>.
+ffmpeg.org publishes GPG signatures rather than hashes; the hash in `conandata.yml`
+was taken from a tarball that verified against its `.asc` with the FFmpeg release
+signing key.
+
+```bash
+conan create index/recipes/ffmpeg/all --version 9.0.2 --build=missing
+```
+
+**The license is always LGPL-2.1-or-later.** The recipe has no options for GPL
+parts (x264, x265) or non-free ones (fdk-aac), and the package ships
+`COPYING.LGPLv2.1`. ConanCenter's ffmpeg can be switched to GPL from a profile, and
+always declares `GPL-2.0-or-later` in its metadata, whatever its configuration.
+`configure` runs with `--disable-autodetect`, so libraries installed on the build
+machine (ALSA, VA-API, X11, SDL, iconv, ...) never get linked. The only
+dependencies are zlib and, with `with_dav1d`, dav1d. FFmpeg's own codecs cover
+H.264, HEVC, VP8/9, AAC, MP3, Opus, Vorbis and more. avdevice and the
+`ffmpeg`/`ffprobe` programs aren't built.
+
+| Option | Default | |
+|---|---|---|
+| `shared` | `False` | gst-plugins uses `True` |
+| `with_zlib` | `True` | PNG, zlib-compressed formats |
+| `with_dav1d` | `False` | software AV1 decoding (`libdav1d`), on the local [`dav1d`](#dav1d-dav1d) recipe |
+| `with_asm` | `True` | hand-written assembly (nasm on x86) |
+
+`find_package(FFmpeg)` gives `FFmpeg::avcodec`, `FFmpeg::avformat`, ...;
+PkgConfigDeps gives `libavcodec`, `libavformat`, .... The test package checks the
+license each library reports and encodes and decodes frames with FFmpeg's MPEG-4
+codec.
+
+FFmpeg's own AV1 decoder only works through hardware acceleration, so without
+`with_dav1d` there's no software AV1 decoding. dav1d is BSD-2-Clause, and AV1 is
+royalty-free, so turning it on changes neither the license nor the patent
+situation. It's for programs that use FFmpeg directly: gst-libav deliberately skips
+FFmpeg decoders that wrap external libraries (names starting with `lib`), so it
+doesn't expose `libdav1d`. On NVIDIA GPUs, gst-plugins' `nvav1dec` decodes AV1 in
+hardware.
+
+## dav1d: `dav1d`
+
+`index/recipes/dav1d` builds VideoLAN's AV1 decoder library (BSD-2-Clause) from the
+release tarball on <https://downloads.videolan.org/pub/videolan/dav1d/>; the hash
+matches the published `.sha256`. It uses dav1d's own Meson build with
+`auto_features=disabled`; the CLI, tests and examples aren't built, and the library
+needs only libc, libm and threads. Options: `shared` (default `False`; the static
+library is position-independent, so FFmpeg's shared libraries can include it),
+`with_asm` (nasm on x86), `bitdepth_8` and `bitdepth_16` (10/12-bit video), both on.

@@ -58,21 +58,6 @@ SYSTEM_PC = {
     "with_x11": ("x11", "x11-xcb", "xext"),
     "with_gl": ("egl", "gl", "glesv2", "glx", "opengl"),
 }
-# FFmpeg for with_libav, LGPL only and self-contained: no GPL (x264, x265, postproc),
-# no non-free fdk-aac, no system libraries (ALSA, PulseAudio, VA-API, VDPAU, X11),
-# no external codec libraries or OpenSSL. FFmpeg's own decoders cover H.264, HEVC,
-# VP8/9, AAC, MP3, Opus, Vorbis, ... Consumers can override any of these.
-FFMPEG_OPTIONS = {
-    "shared": True, "avdevice": False, "postproc": False, "with_programs": False,
-    "with_ssl": False, "with_bzip2": False, "with_lzma": False,
-    "with_libiconv": False, "with_freetype": False, "with_openjpeg": False,
-    "with_openh264": False, "with_opus": False, "with_vorbis": False,
-    "with_libx264": False, "with_libx265": False, "with_libvpx": False,
-    "with_libmp3lame": False, "with_libfdk_aac": False, "with_libwebp": False,
-    "with_libalsa": False, "with_pulse": False, "with_vaapi": False,
-    "with_vdpau": False, "with_xcb": False, "with_xlib": False,
-    "with_libsvtav1": False, "with_libaom": False, "with_libdav1d": False,
-}
 # fmt: on
 
 
@@ -99,9 +84,10 @@ class GstPluginsConan(ConanFile):
     and the elements only register when the driver provides them. With with_gl, the
     CUDA library gets GL interop, which links the GL (and X11) libraries.
 
-    with_libav adds gst-libav (avdec_h264, avenc_mpeg4, avdemux_*, ...) on FFmpeg from
-    ConanCenter, configured by FFMPEG_OPTIONS. Off by default: FFmpeg is a large
-    build, and its H.264/HEVC/AAC codecs are patent-encumbered in some countries.
+    with_libav adds gst-libav (avdec_h264, avenc_mpeg4, avdemux_*, ...) on the local
+    ffmpeg recipe (index/recipes/ffmpeg): LGPL only, no system or external codec
+    libraries. Off by default: FFmpeg is a large build, and its H.264/HEVC/AAC codecs
+    are patent-encumbered in some countries.
     """
 
     name = "gst-plugins"
@@ -129,7 +115,7 @@ class GstPluginsConan(ConanFile):
         "with_v4l2": True,
         "with_libav": False,
         "glib/*:shared": True,
-        **{f"ffmpeg/*:{k}": v for k, v in FFMPEG_OPTIONS.items()},
+        "ffmpeg/*:shared": True,
     }
 
     def layout(self):
@@ -141,7 +127,7 @@ class GstPluginsConan(ConanFile):
         self.requires("glib/[>=2.76 <3]", transitive_headers=True, transitive_libs=True)
         self.requires("zlib/[>=1.2.11 <2]")
         if self.options.with_libav:
-            self.requires("ffmpeg/[>=7.1 <10]")
+            self.requires("ffmpeg/[>=9.0 <10]")  # index/recipes/ffmpeg
 
     def build_requirements(self):
         self.tool_requires("meson/[>=1.4 <2]")

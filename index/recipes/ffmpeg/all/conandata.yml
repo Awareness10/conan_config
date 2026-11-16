@@ -1,0 +1,7 @@
+# Official release tarballs from https://ffmpeg.org/releases/. FFmpeg publishes GPG
+# signatures, not hashes: the tarball verified against its .asc with the FFmpeg
+# release signing key (FCF9 86EA 15E6 E293 A564 4F10 B432 2F04 D676 58D8).
+sources:
+  "9.0.2":
+    url: "https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz"
+    sha256: "8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e"
