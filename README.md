@@ -17,6 +17,7 @@ Example Conan 2 configuration repo for testing `conan config install`.
 | `extensions/hooks/hook_progress.py` | Progress for downloads, uploads, source extraction, package unpacking, archive compression (`conan upload`, `conan cache save`) and `git clone`; parallel operations get a line each (`CONAN_PROGRESS=0` disables) |
 | `extensions/hooks/progress_themes/` | Progress line themes: `paru` (default), `btop`; pick with `CONAN_PROGRESS_THEME` |
 | `dev/preview_progress.py` | Simulated preview of every theme (`python dev/preview_progress.py [theme]`); not installed |
+| `dev/gst_codec_bench.py` | NVIDIA H.264/H.265/AV1 encode/decode benchmark with GStreamer (speed, CPU, NVENC/NVDEC, GPU memory, PSNR); not installed |
 | `extensions/hooks/hook_timing.py` | Times source/generate/build/package per package; `Step times` section at exit (`CONAN_TIMING=0` disables) |
 | `extensions/commands/example/cmd_hello.py` | Custom command: `conan example:hello [name]` |
 | `extensions/commands/sync/cmd_config.py` | Auto-sync before every conan command + `conan sync:config` |
@@ -334,6 +335,25 @@ H.264 transcode, synthetic test clip, `fakesink sync=false`):
   Ada's AV1 also gives better quality per bit.
 - `nvidia-smi dmon -s u` shows encoder/decoder load. An encoder near 100% means
   a faster preset or more parallel streams.
+
+**Benchmark:** `dev/gst_codec_bench.py` encodes the same clip with
+`nvh264enc`, `nvh265enc` and `nvav1enc` at the same bitrate(s), then decodes it with
+the matching `nv*dec`. It reports encode/decode fps, CPU, NVENC/NVDEC utilization
+and the run's GPU memory (NVML), the actual bitrate, and PSNR against the clip:
+
+```bash
+conan install --requires=gst-plugins/1.28.9 -g VirtualRunEnv --output-folder=build/gst-env
+source build/gst-env/conanrun.sh
+uv run dev/gst_codec_bench.py --input clip.mp4 --bitrates 2000,4000,8000 --json out.json
+```
+
+Use real footage: the default synthetic clip (`videotestsrc`) compresses far below
+any useful bitrate. Speed is GStreamer's own pipeline time, without process start
+or CUDA setup. Timed runs repeat the clip (`concat`) to last at least
+`--min-seconds` (2), because NVML averages utilization over its own sampling
+window. `--preset`, `--rc`, `--gop` and `--enc-props` set the encoders; `--help`
+lists the rest. NVML reports NVENC load averaged over all of the card's encoder
+engines, so one stream on a two-engine card shows about 50%.
 
 ### Cross-compiling for Jetson (L4T)
 

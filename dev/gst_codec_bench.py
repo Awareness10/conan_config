@@ -1,0 +1,409 @@
+#!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["numpy", "nvidia-ml-py"]
+# ///
+"""Benchmark H.264, H.265 and AV1 encode/decode on an NVIDIA GPU with GStreamer.
+
+Every codec encodes the same raw NV12 clip (NVENC/NVDEC's native format) at the
+same bitrate(s). For each run:
+- encode: speed, CPU time, peak RSS, NVENC/GPU utilization, GPU memory, bitrate
+- decode: speed (frames stay in GPU memory), CPU, NVDEC utilization, GPU memory
+- quality: PSNR (Y and YUV 6:1:1) of the decoded frames against the clip
+
+Speed comes from GStreamer's own "Execution ended after" time, which leaves out
+process start and CUDA initialization. Utilization and the run's GPU memory come
+from NVML, sampled every 50 ms.
+
+Run it in the gst-plugins run environment (gst-launch-1.0 and the plugins on PATH):
+
+    conan install --requires=gst-plugins/1.28.9 -g VirtualRunEnv --output-folder=build/gst-env
+    source build/gst-env/conanrun.sh
+    uv run dev/gst_codec_bench.py --input clip.mp4 --bitrates 2000,4000,8000
+
+Without --input the clip is synthetic (videotestsrc), which compresses unrealistically
+well: use real footage for bitrate/quality comparisons.
+"""
+
+import argparse
+import csv
+import json
+import math
+import os
+import re
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+import numpy as np
+
+# name -> (encoder, parser, decoder). The encoders share preset/bitrate/rc-mode/...
+CODECS = {
+    "h264": ("nvh264enc", "h264parse", "nvh264dec"),
+    "h265": ("nvh265enc", "h265parse", "nvh265dec"),
+    "av1": ("nvav1enc", "av1parse", "nvav1dec"),
+}
+
+
+@dataclass
+class Run:
+    """One gst-launch-1.0 run, measured."""
+
+    seconds: float = 0.0  # PLAYING -> EOS, from gst-launch-1.0
+    wall: float = 0.0  # whole process, including startup
+    cpu: float = 0.0  # user + system seconds
+    max_rss_mb: float = 0.0
+    gpu_util: float = 0.0  # mean %, over the run
+    enc_util: float = 0.0
+    dec_util: float = 0.0
+    gpu_mem_mb: float = 0.0  # peak, this process only
+
+
+@dataclass
+class Result:
+    codec: str
+    bitrate_kbps: int
+    preset: str
+    encode: Run = field(default_factory=Run)
+    decode: Run = field(default_factory=Run)
+    encode_fps: float = 0.0
+    decode_fps: float = 0.0
+    actual_kbps: float = 0.0
+    psnr_y: float = 0.0
+    psnr_yuv: float = 0.0
+
+
+class GpuSampler:
+    """Samples NVML every 50 ms while a process runs."""
+
+    def __init__(self, nvml, handle):
+        self.nvml, self.handle = nvml, handle
+        self.samples, self.mem, self.pid = [], 0, None
+        self._stop = threading.Event()
+
+    def _process_mem(self):
+        procs = []
+        for query in (
+            self.nvml.nvmlDeviceGetComputeRunningProcesses,
+            self.nvml.nvmlDeviceGetGraphicsRunningProcesses,
+        ):
+            try:
+                procs += query(self.handle)
+            except self.nvml.NVMLError:
+                pass
+        return sum(p.usedGpuMemory or 0 for p in procs if p.pid == self.pid)
+
+    def _loop(self):
+        while not self._stop.is_set():
+            util = self.nvml.nvmlDeviceGetUtilizationRates(self.handle)
+            enc = self.nvml.nvmlDeviceGetEncoderUtilization(self.handle)[0]
+            dec = self.nvml.nvmlDeviceGetDecoderUtilization(self.handle)[0]
+            self.samples.append((util.gpu, enc, dec))
+            self.mem = max(self.mem, self._process_mem())
+            self._stop.wait(0.05)
+
+    def __enter__(self):
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._stop.set()
+        self._thread.join()
+
+    def means(self):
+        if not self.samples:
+            return 0.0, 0.0, 0.0
+        return tuple(statistics.fmean(col) for col in zip(*self.samples))
+
+
+def gst_launch(pipeline, sampler=None):
+    """Runs gst-launch-1.0 -e <pipeline>; returns a Run (raises on failure)."""
+    cmd = ["gst-launch-1.0", "-e", *pipeline.split()]
+    start = time.perf_counter()
+    proc = subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+    )
+    if sampler:
+        sampler.pid = proc.pid
+        with sampler:
+            output = proc.stdout.read()
+            _, status, usage = os.wait4(proc.pid, 0)
+    else:
+        output = proc.stdout.read()
+        _, status, usage = os.wait4(proc.pid, 0)
+    wall = time.perf_counter() - start
+    if os.waitstatus_to_exitcode(status) != 0 or "ERROR" in output:
+        raise RuntimeError(f"gst-launch-1.0 failed:\n  {pipeline}\n{output}")
+    m = re.search(r"Execution ended after (\d+):(\d+):(\d+\.\d+)", output)
+    seconds = int(m[1]) * 3600 + int(m[2]) * 60 + float(m[3]) if m else wall
+    run = Run(
+        seconds=seconds,
+        wall=wall,
+        cpu=usage.ru_utime + usage.ru_stime,
+        max_rss_mb=usage.ru_maxrss / 1024,
+    )
+    if sampler:
+        run.gpu_util, run.enc_util, run.dec_util = sampler.means()
+        run.gpu_mem_mb = sampler.mem / 2**20
+    return run
+
+
+def element_exists(name):
+    return (
+        subprocess.run(["gst-inspect-1.0", "--exists", name], check=False).returncode
+        == 0
+    )
+
+
+def make_reference(args, path):
+    """Writes args.frames raw NV12 frames (the clip every codec encodes)."""
+    caps = (
+        f"video/x-raw,format=NV12,width={args.width},height={args.height},"
+        f"framerate={args.fps}/1"
+    )
+    if args.input:
+        uri = Path(args.input).resolve().as_uri()
+        src = (
+            f"uridecodebin uri={uri} ! videoconvertscale ! videorate ! {caps} "
+            f"! identity eos-after={args.frames}"
+        )
+    else:
+        src = f"videotestsrc num-buffers={args.frames} pattern={args.pattern} ! {caps}"
+    gst_launch(f"{src} ! filesink location={path}")
+    frame = args.width * args.height * 3 // 2
+    frames = path.stat().st_size // frame
+    if frames < args.frames:
+        sys.exit(f"the input gave only {frames} frames (asked for {args.frames})")
+
+
+def psnr(ref_path, dec_path, width, height):
+    """Mean per-frame PSNR of Y, and of Y/U/V weighted 6:1:1, in dB."""
+    frame = width * height * 3 // 2
+    ref = np.memmap(ref_path, dtype=np.uint8, mode="r")
+    dec = np.memmap(dec_path, dtype=np.uint8, mode="r")
+    n = min(ref.size, dec.size) // frame
+    if n == 0:
+        return 0.0, 0.0
+    y = width * height
+    ys, yuvs = [], []
+    for i in range(n):
+        r = ref[i * frame : (i + 1) * frame].astype(np.int32)
+        d = dec[i * frame : (i + 1) * frame].astype(np.int32)
+        err = (r - d) ** 2
+        uv = err[y:]  # NV12: U and V interleaved after the Y plane
+        mse = [err[:y].mean(), uv[0::2].mean(), uv[1::2].mean()]
+        db = [99.0 if m == 0 else 10 * np.log10(255**2 / m) for m in mse]
+        ys.append(db[0])
+        yuvs.append((6 * db[0] + db[1] + db[2]) / 8)
+    return float(np.mean(ys)), float(np.mean(yuvs))
+
+
+def looped(source, sink, loops):
+    """source played loops times in a row (GStreamer's concat), into sink."""
+    branches = " ".join(f"{source} ! c." for _ in range(loops))
+    return f"concat name=c ! {sink} {branches}"
+
+
+def timed(args, source, sink, nvml, handle):
+    """(median Run, frames per run): source repeated to last >= --min-seconds."""
+    first = gst_launch(looped(source, sink, 1))  # warm-up, and gives the speed
+    loops = max(1, min(100, math.ceil(args.min_seconds / max(first.seconds, 1e-3))))
+    runs = [
+        gst_launch(looped(source, sink, loops), GpuSampler(nvml, handle))
+        for _ in range(args.repeat)
+    ]
+    return sorted(runs, key=lambda r: r.seconds)[len(runs) // 2], args.frames * loops
+
+
+def bench(args, codec, bitrate, ref, work, nvml, handle):
+    enc, parse, dec = CODECS[codec]
+    raw = (
+        f"filesrc location={ref} ! rawvideoparse format=nv12 width={args.width} "
+        f"height={args.height} framerate={args.fps}/1"
+    )
+    encoder = (
+        f"{enc} preset={args.preset} rc-mode={args.rc} bitrate={bitrate} "
+        f"gop-size={args.gop} {args.enc_props} ! {parse}"
+    )
+    mkv = work / f"{codec}-{bitrate}.mkv"
+    stream = f"filesrc location={mkv} ! matroskademux ! {parse}"
+    result = Result(codec=codec, bitrate_kbps=bitrate, preset=args.preset)
+
+    # One pass to a file: bitrate, quality, and the stream the decode runs use.
+    gst_launch(f"{raw} ! queue ! {encoder} ! matroskamux ! filesink location={mkv}")
+    result.actual_kbps = mkv.stat().st_size * 8 / 1000 / (args.frames / args.fps)
+    if not args.no_psnr:
+        out = work / f"{codec}-{bitrate}.yuv"
+        gst_launch(
+            f"{stream} ! {dec} ! video/x-raw,format=NV12 ! filesink location={out}"
+        )
+        result.psnr_y, result.psnr_yuv = psnr(ref, out, args.width, args.height)
+        out.unlink()
+
+    # Timed runs: no muxing or file writing; decoded frames stay in GPU memory.
+    result.encode, frames = timed(
+        args, raw, f"queue ! {encoder} ! fakesink sync=false", nvml, handle
+    )
+    result.encode_fps = frames / result.encode.seconds
+    result.decode, frames = timed(
+        args,
+        stream,
+        f"{dec} ! video/x-raw(memory:CUDAMemory) ! fakesink sync=false",
+        nvml,
+        handle,
+    )
+    result.decode_fps = frames / result.decode.seconds
+    return result
+
+
+def print_table(results):
+    head = (
+        f"{'codec':<5} {'kbps':>6} {'actual':>7} {'PSNR-Y':>7} {'YUV':>6} | "
+        f"{'enc fps':>8} {'CPU%':>5} {'NVENC%':>6} {'GPU MB':>6} | "
+        f"{'dec fps':>8} {'CPU%':>5} {'NVDEC%':>6} {'GPU MB':>6}"
+    )
+    print(head)
+    print("-" * len(head))
+    for r in results:
+        e, d = r.encode, r.decode
+        print(
+            f"{r.codec:<5} {r.bitrate_kbps:>6} {r.actual_kbps:>7.0f} "
+            f"{r.psnr_y:>7.2f} {r.psnr_yuv:>6.2f} | "
+            f"{r.encode_fps:>8.0f} {100 * e.cpu / e.seconds:>5.0f} "
+            f"{e.enc_util:>6.0f} {e.gpu_mem_mb:>6.0f} | "
+            f"{r.decode_fps:>8.0f} {100 * d.cpu / d.seconds:>5.0f} "
+            f"{d.dec_util:>6.0f} {d.gpu_mem_mb:>6.0f}"
+        )
+
+
+def main():
+    p = argparse.ArgumentParser(
+        description=__doc__.split("\n\n")[0],
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p.add_argument(
+        "--input", help="video file to take frames from (default: synthetic)"
+    )
+    p.add_argument(
+        "--pattern", default="ball", help="videotestsrc pattern (default: ball)"
+    )
+    p.add_argument("--codecs", default="h264,h265,av1")
+    p.add_argument("--bitrates", default="4000", help="kbit/s, comma-separated")
+    p.add_argument("--width", type=int, default=1920)
+    p.add_argument("--height", type=int, default=1080)
+    p.add_argument("--fps", type=int, default=30)
+    p.add_argument("--frames", type=int, default=600)
+    p.add_argument("--preset", default="p4", help="p1 (fastest) .. p7 (best)")
+    p.add_argument("--rc", default="cbr", help="rc-mode (cbr, vbr, constqp)")
+    p.add_argument("--gop", type=int, default=60, help="frames between keyframes")
+    p.add_argument(
+        "--enc-props",
+        default="",
+        help='extra encoder properties, e.g. "tune=ultra-low-latency"',
+    )
+    p.add_argument(
+        "--repeat", type=int, default=3, help="runs per step; the median is reported"
+    )
+    p.add_argument(
+        "--min-seconds",
+        type=float,
+        default=2.0,
+        help="timed runs repeat the clip to last at least this long (NVML needs ~1 s+)",
+    )
+    p.add_argument("--no-psnr", action="store_true", help="skip the quality pass")
+    p.add_argument(
+        "--workdir", help="for the clip and outputs (default: a temporary folder)"
+    )
+    p.add_argument(
+        "--keep", action="store_true", help="keep the clip and encoded files"
+    )
+    p.add_argument("--json", help="write the results to this JSON file")
+    p.add_argument("--csv", help="write the results to this CSV file")
+    args = p.parse_args()
+
+    if (
+        not shutil.which("gst-launch-1.0")
+        or "GST_PLUGIN_SYSTEM_PATH_1_0" not in os.environ
+    ):
+        sys.exit("run in the gst-plugins run environment: source .../conanrun.sh")
+    codecs = [c.strip() for c in args.codecs.split(",")]
+    if unknown := [c for c in codecs if c not in CODECS]:
+        sys.exit(f"unknown codec(s): {', '.join(unknown)} (known: {', '.join(CODECS)})")
+    missing = [e for c in codecs for e in CODECS[c] if not element_exists(e)]
+    if missing:
+        sys.exit(
+            f"missing GStreamer elements (no NVIDIA driver?): {', '.join(missing)}"
+        )
+
+    import pynvml  # only needed once the GPU checks pass
+
+    pynvml.nvmlInit()
+    handle = pynvml.nvmlDeviceGetHandleByIndex(0)  # the nv* elements' default GPU
+    gpu = pynvml.nvmlDeviceGetName(handle)
+    driver = pynvml.nvmlSystemGetDriverVersion()
+
+    work = Path(args.workdir or tempfile.mkdtemp(prefix="gst-bench-"))
+    work.mkdir(parents=True, exist_ok=True)
+    ref = work / "reference.yuv"
+    try:
+        source = args.input or f"videotestsrc pattern={args.pattern} (synthetic)"
+        print(f"GPU: {gpu}, driver {driver}")
+        print(
+            f"Clip: {source}, {args.width}x{args.height} @ {args.fps} fps, "
+            f"{args.frames} frames; preset {args.preset}, rc {args.rc}, "
+            f"gop {args.gop}; timed runs repeat the clip to >= {args.min_seconds:g} s, "
+            f"median of {args.repeat}"
+        )
+        make_reference(args, ref)
+        results = []
+        for bitrate in (int(b) for b in args.bitrates.split(",")):
+            for codec in codecs:
+                print(f"  {codec} @ {bitrate} kbit/s ...", flush=True)
+                results.append(bench(args, codec, bitrate, ref, work, pynvml, handle))
+        print()
+        print_table(results)
+        if any(r.actual_kbps < 0.5 * r.bitrate_kbps for r in results):
+            print(
+                "\nNote: some streams used well under the target bitrate: the clip is "
+                "too easy to compress for a fair comparison (use --input with real footage)."
+            )
+        meta = {"gpu": gpu, "driver": driver, "source": source, **vars(args)}
+        if args.json:
+            data = {"meta": meta, "results": [asdict(r) for r in results]}
+            Path(args.json).write_text(json.dumps(data, indent=2))
+        if args.csv:
+            with open(args.csv, "w", newline="") as f:
+                rows = [
+                    {
+                        **{
+                            k: v
+                            for k, v in asdict(r).items()
+                            if k not in ("encode", "decode")
+                        },
+                        **{f"encode_{k}": v for k, v in asdict(r.encode).items()},
+                        **{f"decode_{k}": v for k, v in asdict(r.decode).items()},
+                    }
+                    for r in results
+                ]
+                writer = csv.DictWriter(f, fieldnames=rows[0].keys())
+                writer.writeheader()
+                writer.writerows(rows)
+    finally:
+        pynvml.nvmlShutdown()
+        if args.keep:
+            print(f"\nFiles kept in {work}")
+        elif not args.workdir:
+            shutil.rmtree(work, ignore_errors=True)
+        else:
+            ref.unlink(missing_ok=True)
+
+
+if __name__ == "__main__":
+    main()
