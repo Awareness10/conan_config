@@ -4,3 +4,5 @@ __pycache__/
 # conan create leaves these in each test_package/
 **/test_package/build/
 CMakeUserPresets.json
+# Local environments, e.g. the benchmark's build/gst-env (README)
+/build/

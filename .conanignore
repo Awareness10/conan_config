@@ -7,3 +7,4 @@ BACKLOG.md
 dev/*
 *test_package/build/*
 *CMakeUserPresets.json
+build/*

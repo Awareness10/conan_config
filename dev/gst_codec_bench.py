@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.10"
 # dependencies = ["numpy", "nvidia-ml-py"]
@@ -7,15 +7,20 @@
 
 Every codec encodes the same raw NV12 clip (NVENC/NVDEC's native format) at the
 same bitrate(s). For each run:
-- encode: speed, CPU time, peak RSS, NVENC/GPU utilization, GPU memory, bitrate
-- decode: speed (frames stay in GPU memory), CPU, NVDEC utilization, GPU memory
+- encode: speed, CPU time, peak RSS, NVENC/GPU utilization, GPU memory, board power
+  and energy per frame, bitrate
+- decode: speed (frames stay in GPU memory), CPU, NVDEC utilization, GPU memory,
+  board power and energy per frame
 - quality: PSNR (Y and YUV 6:1:1) of the decoded frames against the clip, plus SSIM
   and XPSNR (luma, perceptually weighted) when an ffmpeg is on PATH
   (ffmpeg/*:programs=True, see below)
 
 Speed comes from GStreamer's own "Execution ended after" time, which leaves out
-process start and CUDA initialization. Utilization and the run's GPU memory come
-from NVML, sampled every 50 ms.
+process start and CUDA initialization. Utilization, clocks and the run's GPU memory
+come from NVML, sampled every 50 ms. Power is the board's average over the run, from
+NVML's energy counter; energy per frame is that power times the pipeline time,
+divided by the frames. The GPU's idle power is measured once before any work, and
+the JSON/CSV also give energy above idle (the part the pipeline added).
 
 Run it in the gst-plugins run environment (gst-launch-1.0 and the plugins on PATH):
 
@@ -24,6 +29,10 @@ Run it in the gst-plugins run environment (gst-launch-1.0 and the plugins on PAT
         -g VirtualRunEnv --output-folder=build/gst-env
     source build/gst-env/conanrun.sh
     uv run dev/gst_codec_bench.py --input clip.mp4 --bitrates 2000,4000,8000
+
+numpy and nvidia-ml-py come from the script metadata above: `uv run`, or run it
+directly (./dev/gst_codec_bench.py). Started with plain `python` and without them,
+it re-runs itself with uv.
 
 Without --input the clip is synthetic (videotestsrc), which compresses unrealistically
 well: use real footage for bitrate/quality comparisons. ffmpeg (for SSIM) needs
@@ -47,7 +56,18 @@ import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-import numpy as np
+try:
+    import numpy as np
+    import pynvml
+except ImportError:
+    # Started with plain python: uv installs the dependencies from the metadata.
+    if shutil.which("uv") and not os.environ.get("GST_CODEC_BENCH_UV"):
+        os.environ["GST_CODEC_BENCH_UV"] = "1"
+        os.execvp("uv", ["uv", "run", "--quiet", "--script", __file__, *sys.argv[1:]])
+    sys.exit(
+        "needs numpy and nvidia-ml-py: run it with `uv run dev/gst_codec_bench.py`, "
+        "or install them (pip install numpy nvidia-ml-py)"
+    )
 
 # name -> (encoder, parser, decoder). The encoders share preset/bitrate/rc-mode/...
 CODECS = {
@@ -69,6 +89,9 @@ class Run:
     enc_util: float = 0.0
     dec_util: float = 0.0
     gpu_mem_mb: float = 0.0  # peak, this process only
+    power_w: float = 0.0  # board, mean over the run (energy counter)
+    video_mhz: float = 0.0  # mean NVENC/NVDEC clock
+    graphics_mhz: float = 0.0
 
 
 @dataclass
@@ -80,6 +103,10 @@ class Result:
     decode: Run = field(default_factory=Run)
     encode_fps: float = 0.0
     decode_fps: float = 0.0
+    encode_mj_per_frame: float = 0.0  # board energy per frame, millijoules
+    decode_mj_per_frame: float = 0.0
+    encode_mj_per_frame_above_idle: float = 0.0
+    decode_mj_per_frame_above_idle: float = 0.0
     actual_kbps: float = 0.0
     psnr_y: float = 0.0
     psnr_yuv: float = 0.0
@@ -88,11 +115,13 @@ class Result:
 
 
 class GpuSampler:
-    """Samples NVML every 50 ms while a process runs."""
+    """Samples NVML every 50 ms while a process runs; reads the energy counter at
+    the start and end."""
 
     def __init__(self, nvml, handle):
         self.nvml, self.handle = nvml, handle
         self.samples, self.mem, self.pid = [], 0, None
+        self.power_w = 0.0
         self._stop = threading.Event()
 
     def _process_mem(self):
@@ -112,11 +141,19 @@ class GpuSampler:
             util = self.nvml.nvmlDeviceGetUtilizationRates(self.handle)
             enc = self.nvml.nvmlDeviceGetEncoderUtilization(self.handle)[0]
             dec = self.nvml.nvmlDeviceGetDecoderUtilization(self.handle)[0]
-            self.samples.append((util.gpu, enc, dec))
+            video = self.nvml.nvmlDeviceGetClockInfo(
+                self.handle, self.nvml.NVML_CLOCK_VIDEO
+            )
+            gfx = self.nvml.nvmlDeviceGetClockInfo(
+                self.handle, self.nvml.NVML_CLOCK_GRAPHICS
+            )
+            self.samples.append((util.gpu, enc, dec, video, gfx))
             self.mem = max(self.mem, self._process_mem())
             self._stop.wait(0.05)
 
     def __enter__(self):
+        self._energy = self.nvml.nvmlDeviceGetTotalEnergyConsumption(self.handle)
+        self._start = time.perf_counter()
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
         return self
@@ -124,10 +161,13 @@ class GpuSampler:
     def __exit__(self, *exc):
         self._stop.set()
         self._thread.join()
+        mj = self.nvml.nvmlDeviceGetTotalEnergyConsumption(self.handle) - self._energy
+        self.power_w = mj / 1000 / (time.perf_counter() - self._start)
 
     def means(self):
+        """Mean GPU, NVENC and NVDEC utilization (%), video and graphics clock (MHz)."""
         if not self.samples:
-            return 0.0, 0.0, 0.0
+            return (0.0,) * 5
         return tuple(statistics.fmean(col) for col in zip(*self.samples))
 
 
@@ -158,9 +198,31 @@ def gst_launch(pipeline, sampler=None):
         max_rss_mb=usage.ru_maxrss / 1024,
     )
     if sampler:
-        run.gpu_util, run.enc_util, run.dec_util = sampler.means()
+        means = sampler.means()
+        run.gpu_util, run.enc_util, run.dec_util = means[:3]
+        run.video_mhz, run.graphics_mhz = means[3:]
         run.gpu_mem_mb = sampler.mem / 2**20
+        run.power_w = sampler.power_w
     return run
+
+
+def idle_power(nvml, handle, seconds=2.0, settle=30.0):
+    """(watts, performance state): the GPU's board power while nothing runs.
+
+    After any work the GPU stays in a high performance state for several seconds,
+    which would inflate "idle" (45 W instead of 11 W on an RTX 4070 Ti SUPER). So it
+    first waits, up to settle seconds, for the lowest state (P8).
+    """
+    deadline = time.monotonic() + settle
+    while (
+        nvml.nvmlDeviceGetPerformanceState(handle) < 8 and time.monotonic() < deadline
+    ):
+        time.sleep(0.5)
+    pstate = nvml.nvmlDeviceGetPerformanceState(handle)
+    start = nvml.nvmlDeviceGetTotalEnergyConsumption(handle)
+    time.sleep(seconds)
+    mj = nvml.nvmlDeviceGetTotalEnergyConsumption(handle) - start
+    return mj / 1000 / seconds, pstate
 
 
 def element_exists(name):
@@ -247,7 +309,13 @@ def ffmpeg_metrics(ref_path, dec_path, width, height):
     return float(ssim[1]), float(xpsnr[1])
 
 
-def bench(args, codec, bitrate, ref, work, nvml, handle):
+def energy(run, frames, idle_w):
+    """(millijoules per frame, the same above idle) for a run of frames."""
+    mj = 1000 * run.seconds / frames
+    return run.power_w * mj, max(0.0, run.power_w - idle_w) * mj
+
+
+def bench(args, codec, bitrate, ref, work, nvml, handle, idle_w):
     enc, parse, dec = CODECS[codec]
     raw = (
         f"filesrc location={ref} ! rawvideoparse format=nv12 width={args.width} "
@@ -278,6 +346,9 @@ def bench(args, codec, bitrate, ref, work, nvml, handle):
         args, raw, f"queue ! {encoder} ! fakesink sync=false", nvml, handle
     )
     result.encode_fps = frames / result.encode.seconds
+    result.encode_mj_per_frame, result.encode_mj_per_frame_above_idle = energy(
+        result.encode, frames, idle_w
+    )
     result.decode, frames = timed(
         args,
         stream,
@@ -286,30 +357,43 @@ def bench(args, codec, bitrate, ref, work, nvml, handle):
         handle,
     )
     result.decode_fps = frames / result.decode.seconds
+    result.decode_mj_per_frame, result.decode_mj_per_frame_above_idle = energy(
+        result.decode, frames, idle_w
+    )
     return result
 
 
 def print_table(results):
+    """Speed and GPU usage first; quality last (YUV-PSNR is in the JSON/CSV)."""
+
+    def side(fps, run, util, mj):
+        return (
+            f"{fps:>8.0f} {100 * run.cpu / run.seconds:>5.0f} {util:>6.0f} "
+            f"{run.power_w:>5.0f} {mj:>6.1f} {run.gpu_mem_mb:>6.0f}"
+        )
+
+    def opt(value, fmt):
+        return "-" if value is None else format(value, fmt)
+
     head = (
-        f"{'codec':<5} {'kbps':>6} {'actual':>7} {'PSNR-Y':>7} {'YUV':>6} {'SSIM':>6} "
-        f"{'XPSNR':>6} | "
-        f"{'enc fps':>8} {'CPU%':>5} {'NVENC%':>6} {'GPU MB':>6} | "
-        f"{'dec fps':>8} {'CPU%':>5} {'NVDEC%':>6} {'GPU MB':>6}"
+        f"{'codec':<5} {'kbps':>6} {'actual':>7} | "
+        f"{'enc fps':>8} {'CPU%':>5} {'NVENC%':>6} {'W':>5} {'mJ/f':>6} {'GPU MB':>6} | "
+        f"{'dec fps':>8} {'CPU%':>5} {'NVDEC%':>6} {'W':>5} {'mJ/f':>6} {'GPU MB':>6} | "
+        f"{'PSNR-Y':>6} {'SSIM':>6} {'XPSNR':>6}"
     )
     print(head)
     print("-" * len(head))
     for r in results:
-        e, d = r.encode, r.decode
         print(
-            f"{r.codec:<5} {r.bitrate_kbps:>6} {r.actual_kbps:>7.0f} "
-            f"{r.psnr_y:>7.2f} {r.psnr_yuv:>6.2f} "
-            f"{'-' if r.ssim is None else f'{r.ssim:.4f}':>6} "
-            f"{'-' if r.xpsnr is None else f'{r.xpsnr:.2f}':>6} | "
-            f"{r.encode_fps:>8.0f} {100 * e.cpu / e.seconds:>5.0f} "
-            f"{e.enc_util:>6.0f} {e.gpu_mem_mb:>6.0f} | "
-            f"{r.decode_fps:>8.0f} {100 * d.cpu / d.seconds:>5.0f} "
-            f"{d.dec_util:>6.0f} {d.gpu_mem_mb:>6.0f}"
+            f"{r.codec:<5} {r.bitrate_kbps:>6} {r.actual_kbps:>7.0f} | "
+            f"{side(r.encode_fps, r.encode, r.encode.enc_util, r.encode_mj_per_frame)} | "
+            f"{side(r.decode_fps, r.decode, r.decode.dec_util, r.decode_mj_per_frame)} | "
+            f"{r.psnr_y:>6.2f} {opt(r.ssim, '.4f'):>6} {opt(r.xpsnr, '.2f'):>6}"
         )
+    print(
+        "\nW: board power, mean over the run. mJ/f: board energy per frame "
+        "(W x pipeline time / frames)."
+    )
 
 
 def main():
@@ -363,7 +447,14 @@ def main():
         not shutil.which("gst-launch-1.0")
         or "GST_PLUGIN_SYSTEM_PATH_1_0" not in os.environ
     ):
-        sys.exit("run in the gst-plugins run environment: source .../conanrun.sh")
+        sys.exit(
+            "gst-launch-1.0 from gst-plugins isn't on PATH. Set up its run "
+            "environment first (see the README):\n\n"
+            "  conan install --requires=gst-plugins/1.28.9 --requires=ffmpeg/9.0.2 \\\n"
+            '      -o "ffmpeg/*:shared=True" -o "ffmpeg/*:programs=True" \\\n'
+            "      -g VirtualRunEnv --output-folder=build/gst-env\n"
+            "  source build/gst-env/conanrun.sh"
+        )
     codecs = [c.strip() for c in args.codecs.split(",")]
     if unknown := [c for c in codecs if c not in CODECS]:
         sys.exit(f"unknown codec(s): {', '.join(unknown)} (known: {', '.join(CODECS)})")
@@ -372,8 +463,6 @@ def main():
         sys.exit(
             f"missing GStreamer elements (no NVIDIA driver?): {', '.join(missing)}"
         )
-
-    import pynvml  # only needed once the GPU checks pass
 
     pynvml.nvmlInit()
     handle = pynvml.nvmlDeviceGetHandleByIndex(0)  # the nv* elements' default GPU
@@ -385,7 +474,11 @@ def main():
     ref = work / "reference.yuv"
     try:
         source = args.input or f"videotestsrc pattern={args.pattern} (synthetic)"
-        print(f"GPU: {gpu}, driver {driver}")
+        idle_w, pstate = idle_power(pynvml, handle)
+        settled = (
+            "" if pstate >= 8 else f" (still in P{pstate} after 30 s: likely high)"
+        )
+        print(f"GPU: {gpu}, driver {driver}, idle {idle_w:.1f} W{settled}")
         if not args.no_quality:
             ffmpeg = shutil.which("ffmpeg") or "no ffmpeg on PATH, skipped"
             print(f"SSIM/XPSNR: {ffmpeg}")
@@ -400,7 +493,9 @@ def main():
         for bitrate in (int(b) for b in args.bitrates.split(",")):
             for codec in codecs:
                 print(f"  {codec} @ {bitrate} kbit/s ...", flush=True)
-                results.append(bench(args, codec, bitrate, ref, work, pynvml, handle))
+                results.append(
+                    bench(args, codec, bitrate, ref, work, pynvml, handle, idle_w)
+                )
         print()
         print_table(results)
         if any(r.actual_kbps < 0.5 * r.bitrate_kbps for r in results):
@@ -408,7 +503,13 @@ def main():
                 "\nNote: some streams used well under the target bitrate: the clip is "
                 "too easy to compress for a fair comparison (use --input with real footage)."
             )
-        meta = {"gpu": gpu, "driver": driver, "source": source, **vars(args)}
+        meta = {
+            "gpu": gpu,
+            "driver": driver,
+            "idle_w": idle_w,
+            "source": source,
+            **vars(args),
+        }
         if args.json:
             data = {"meta": meta, "results": [asdict(r) for r in results]}
             Path(args.json).write_text(json.dumps(data, indent=2))

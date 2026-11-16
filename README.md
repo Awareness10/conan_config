@@ -339,9 +339,9 @@ H.264 transcode, synthetic test clip, `fakesink sync=false`):
 
 **Benchmark:** `dev/gst_codec_bench.py` encodes the same clip with
 `nvh264enc`, `nvh265enc` and `nvav1enc` at the same bitrate(s), then decodes it with
-the matching `nv*dec`. It reports encode/decode fps, CPU, NVENC/NVDEC utilization
-and the run's GPU memory (NVML), the actual bitrate, and PSNR, SSIM and XPSNR
-against the clip. SSIM and XPSNR use FFmpeg's `ssim` and `xpsnr` filters, so they
+the matching `nv*dec`. It reports encode/decode fps, CPU, NVENC/NVDEC utilization,
+the run's GPU memory, board power and energy per frame (NVML), the actual bitrate,
+and PSNR, SSIM and XPSNR against the clip. SSIM and XPSNR use FFmpeg's `ssim` and `xpsnr` filters, so they
 need the `ffmpeg` tool from the local recipe on PATH, as below; the header prints
 which `ffmpeg` it used:
 
@@ -353,13 +353,24 @@ source build/gst-env/conanrun.sh
 uv run dev/gst_codec_bench.py --input clip.mp4 --bitrates 2000,4000,8000 --json out.json
 ```
 
+`./dev/gst_codec_bench.py` works too, and so does plain `python`: without numpy
+and nvidia-ml-py, the script re-runs itself with `uv`, which installs them from the
+script's metadata. `build/` is ignored by git and by `conan config install`.
+
 Use real footage: the default synthetic clip (`videotestsrc`) compresses far below
 any useful bitrate. Speed is GStreamer's own pipeline time, without process start
 or CUDA setup. Timed runs repeat the clip (`concat`) to last at least
 `--min-seconds` (2), because NVML averages utilization over its own sampling
 window. `--preset`, `--rc`, `--gop` and `--enc-props` set the encoders; `--help`
 lists the rest. NVML reports NVENC load averaged over all of the card's encoder
-engines, so one stream on a two-engine card shows about 50%.
+engines, so one stream on a two-engine card shows about 50%. Power comes from NVML's
+energy counter, as the board's average over each run; energy per frame is that power
+times the pipeline time. The header shows the GPU's idle power, measured before any
+work once the GPU has dropped to its idle performance state (it stays high for
+several seconds after any GPU work), and the JSON/CSV also give energy per frame
+above idle. The GPU runs its
+graphics clock at full boost even when only NVENC/NVDEC work, so one stream draws
+far more than idle.
 
 ### Cross-compiling for Jetson (L4T)
 
