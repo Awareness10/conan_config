@@ -9,7 +9,8 @@ Every codec encodes the same raw NV12 clip (NVENC/NVDEC's native format) at the
 same bitrate(s). For each run:
 - encode: speed, CPU time, peak RSS, NVENC/GPU utilization, GPU memory, bitrate
 - decode: speed (frames stay in GPU memory), CPU, NVDEC utilization, GPU memory
-- quality: PSNR (Y and YUV 6:1:1) of the decoded frames against the clip
+- quality: PSNR (Y and YUV 6:1:1) of the decoded frames against the clip, and SSIM
+  when an ffmpeg is on PATH (ffmpeg/*:programs=True, see below)
 
 Speed comes from GStreamer's own "Execution ended after" time, which leaves out
 process start and CUDA initialization. Utilization and the run's GPU memory come
@@ -17,12 +18,16 @@ from NVML, sampled every 50 ms.
 
 Run it in the gst-plugins run environment (gst-launch-1.0 and the plugins on PATH):
 
-    conan install --requires=gst-plugins/1.28.9 -g VirtualRunEnv --output-folder=build/gst-env
+    conan install --requires=gst-plugins/1.28.9 --requires=ffmpeg/9.0.2 \
+        -o "ffmpeg/*:shared=True" -o "ffmpeg/*:programs=True" \
+        -g VirtualRunEnv --output-folder=build/gst-env
     source build/gst-env/conanrun.sh
     uv run dev/gst_codec_bench.py --input clip.mp4 --bitrates 2000,4000,8000
 
 Without --input the clip is synthetic (videotestsrc), which compresses unrealistically
-well: use real footage for bitrate/quality comparisons.
+well: use real footage for bitrate/quality comparisons. ffmpeg (for SSIM) needs
+shared=True: the run environment leaves a static library's bin folder off PATH, and
+then a system ffmpeg would be used. The header shows which one is.
 """
 
 import argparse
@@ -77,6 +82,7 @@ class Result:
     actual_kbps: float = 0.0
     psnr_y: float = 0.0
     psnr_yuv: float = 0.0
+    ssim: float | None = None  # all planes; None without ffmpeg
 
 
 class GpuSampler:
@@ -222,6 +228,20 @@ def timed(args, source, sink, nvml, handle):
     return sorted(runs, key=lambda r: r.seconds)[len(runs) // 2], args.frames * loops
 
 
+def ssim(ref_path, dec_path, width, height):
+    """SSIM over all planes, from ffmpeg's ssim filter (None without ffmpeg)."""
+    if not shutil.which("ffmpeg"):
+        return None
+    raw = ["-f", "rawvideo", "-pix_fmt", "nv12", "-s", f"{width}x{height}", "-i"]
+    cmd = ["ffmpeg", "-hide_banner", "-nostats", *raw, str(dec_path), *raw]
+    cmd += [str(ref_path), "-lavfi", "[0:v][1:v]ssim", "-f", "null", "-"]
+    out = subprocess.run(cmd, capture_output=True, text=True, check=False).stderr
+    m = re.search(r"SSIM .* All:([\d.]+)", out)
+    if not m:
+        raise RuntimeError(f"ffmpeg ssim failed:\n{out}")
+    return float(m[1])
+
+
 def bench(args, codec, bitrate, ref, work, nvml, handle):
     enc, parse, dec = CODECS[codec]
     raw = (
@@ -239,12 +259,13 @@ def bench(args, codec, bitrate, ref, work, nvml, handle):
     # One pass to a file: bitrate, quality, and the stream the decode runs use.
     gst_launch(f"{raw} ! queue ! {encoder} ! matroskamux ! filesink location={mkv}")
     result.actual_kbps = mkv.stat().st_size * 8 / 1000 / (args.frames / args.fps)
-    if not args.no_psnr:
+    if not args.no_quality:
         out = work / f"{codec}-{bitrate}.yuv"
         gst_launch(
             f"{stream} ! {dec} ! video/x-raw,format=NV12 ! filesink location={out}"
         )
         result.psnr_y, result.psnr_yuv = psnr(ref, out, args.width, args.height)
+        result.ssim = ssim(ref, out, args.width, args.height)
         out.unlink()
 
     # Timed runs: no muxing or file writing; decoded frames stay in GPU memory.
@@ -265,7 +286,7 @@ def bench(args, codec, bitrate, ref, work, nvml, handle):
 
 def print_table(results):
     head = (
-        f"{'codec':<5} {'kbps':>6} {'actual':>7} {'PSNR-Y':>7} {'YUV':>6} | "
+        f"{'codec':<5} {'kbps':>6} {'actual':>7} {'PSNR-Y':>7} {'YUV':>6} {'SSIM':>6} | "
         f"{'enc fps':>8} {'CPU%':>5} {'NVENC%':>6} {'GPU MB':>6} | "
         f"{'dec fps':>8} {'CPU%':>5} {'NVDEC%':>6} {'GPU MB':>6}"
     )
@@ -275,7 +296,8 @@ def print_table(results):
         e, d = r.encode, r.decode
         print(
             f"{r.codec:<5} {r.bitrate_kbps:>6} {r.actual_kbps:>7.0f} "
-            f"{r.psnr_y:>7.2f} {r.psnr_yuv:>6.2f} | "
+            f"{r.psnr_y:>7.2f} {r.psnr_yuv:>6.2f} "
+            f"{'-' if r.ssim is None else f'{r.ssim:.4f}':>6} | "
             f"{r.encode_fps:>8.0f} {100 * e.cpu / e.seconds:>5.0f} "
             f"{e.enc_util:>6.0f} {e.gpu_mem_mb:>6.0f} | "
             f"{r.decode_fps:>8.0f} {100 * d.cpu / d.seconds:>5.0f} "
@@ -317,7 +339,7 @@ def main():
         default=2.0,
         help="timed runs repeat the clip to last at least this long (NVML needs ~1 s+)",
     )
-    p.add_argument("--no-psnr", action="store_true", help="skip the quality pass")
+    p.add_argument("--no-quality", action="store_true", help="skip the PSNR/SSIM pass")
     p.add_argument(
         "--workdir", help="for the clip and outputs (default: a temporary folder)"
     )
@@ -355,6 +377,8 @@ def main():
     try:
         source = args.input or f"videotestsrc pattern={args.pattern} (synthetic)"
         print(f"GPU: {gpu}, driver {driver}")
+        if not args.no_quality:
+            print(f"SSIM: {shutil.which('ffmpeg') or 'no ffmpeg on PATH, skipped'}")
         print(
             f"Clip: {source}, {args.width}x{args.height} @ {args.fps} fps, "
             f"{args.frames} frames; preset {args.preset}, rc {args.rc}, "

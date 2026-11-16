@@ -40,7 +40,10 @@ class FFmpegConan(ConanFile):
     acceleration: with_dav1d adds software AV1 decoding (libdav1d).
 
     Built: avutil, swresample, swscale, avcodec, avformat, avfilter. avdevice (needs
-    system capture/output libraries) and the ffmpeg/ffprobe programs aren't.
+    system capture/output libraries) isn't. programs adds the ffmpeg and ffprobe
+    command-line tools (not ffplay, which needs SDL), e.g. for the psnr/ssim filters.
+    They get an $ORIGIN/../lib RPATH. Consumers' run environments (VirtualRunEnv) only
+    put them on PATH with shared=True: a static library isn't a run dependency.
     """
 
     name = "ffmpeg"
@@ -59,12 +62,14 @@ class FFmpegConan(ConanFile):
         "with_zlib": [True, False],
         "with_dav1d": [True, False],
         "with_asm": [True, False],
+        "programs": [True, False],
     }
     default_options = {  # noqa: RUF012
         "shared": False,
         "with_zlib": True,
         "with_dav1d": False,
         "with_asm": True,
+        "programs": False,
     }
 
     def layout(self):
@@ -130,7 +135,7 @@ class FFmpegConan(ConanFile):
             "--disable-gpl",
             "--disable-nonfree",
             "--disable-version3",
-            "--disable-programs",
+            "--disable-programs",  # then ffmpeg/ffprobe below, with programs
             "--disable-doc",
             "--disable-avdevice",
             "--enable-pic",
@@ -148,6 +153,13 @@ class FFmpegConan(ConanFile):
         ]
         if self.options.with_dav1d:
             args.append("--pkg-config=pkgconf")
+        if self.options.programs:
+            args += ["--enable-ffmpeg", "--enable-ffprobe"]
+            if shared:
+                # The programs find this package's libraries, not a system FFmpeg
+                # with the same sonames. Three rounds of expansion: configure's eval
+                # (\$ -> $), make ($$ -> $), the shell (kept by the single quotes).
+                args.append(r"--extra-ldexeflags=-Wl,-rpath,'\$\$ORIGIN/../lib'")
         if not self.options.with_asm:
             args.append("--disable-asm")
         if self.settings.build_type == "Debug":

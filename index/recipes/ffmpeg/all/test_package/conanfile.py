@@ -35,3 +35,10 @@ class TestPackageConan(ConanFile):
             test = os.path.join(self.cpp.build.bindir, "test_package")
             dav1d = self.dependencies["ffmpeg"].options.with_dav1d
             self.run(f"{test} {dav1d}", env="conanrun")
+            if self.dependencies["ffmpeg"].options.programs:
+                # Without the run environment: the programs' RPATH has to find the
+                # package's libraries (not a system FFmpeg with the same sonames).
+                bindir = self.dependencies["ffmpeg"].cpp_info.bindirs[0]
+                ffmpeg = os.path.join(bindir, "ffmpeg")
+                self.run(f"{ffmpeg} -hide_banner -version", env=None)
+                self.run(f"{ffmpeg} -hide_banner -h filter=ssim", env=None)

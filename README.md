@@ -339,10 +339,14 @@ H.264 transcode, synthetic test clip, `fakesink sync=false`):
 **Benchmark:** `dev/gst_codec_bench.py` encodes the same clip with
 `nvh264enc`, `nvh265enc` and `nvav1enc` at the same bitrate(s), then decodes it with
 the matching `nv*dec`. It reports encode/decode fps, CPU, NVENC/NVDEC utilization
-and the run's GPU memory (NVML), the actual bitrate, and PSNR against the clip:
+and the run's GPU memory (NVML), the actual bitrate, and PSNR and SSIM against the
+clip. SSIM uses FFmpeg's `ssim` filter, so it needs the `ffmpeg` tool from the local
+recipe on PATH, as below; the header prints which `ffmpeg` it used:
 
 ```bash
-conan install --requires=gst-plugins/1.28.9 -g VirtualRunEnv --output-folder=build/gst-env
+conan install --requires=gst-plugins/1.28.9 --requires=ffmpeg/9.0.2 \
+    -o "ffmpeg/*:shared=True" -o "ffmpeg/*:programs=True" \
+    -g VirtualRunEnv --output-folder=build/gst-env
 source build/gst-env/conanrun.sh
 uv run dev/gst_codec_bench.py --input clip.mp4 --bitrates 2000,4000,8000 --json out.json
 ```
@@ -422,6 +426,7 @@ H.264, HEVC, VP8/9, AAC, MP3, Opus, Vorbis and more. avdevice and the
 | `with_zlib` | `True` | PNG, zlib-compressed formats |
 | `with_dav1d` | `False` | software AV1 decoding (`libdav1d`), on the local [`dav1d`](#dav1d-dav1d) recipe |
 | `with_asm` | `True` | hand-written assembly (nasm on x86) |
+| `programs` | `False` | the `ffmpeg` and `ffprobe` tools (not `ffplay`, which needs SDL), with an `$ORIGIN/../lib` RPATH. A consumer's run environment only puts them on PATH with `shared=True` |
 
 `find_package(FFmpeg)` gives `FFmpeg::avcodec`, `FFmpeg::avformat`, ...;
 PkgConfigDeps gives `libavcodec`, `libavformat`, .... The test package checks the
