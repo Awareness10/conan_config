@@ -224,6 +224,8 @@ its Meson option to `PLUGINS`, plus a requirement if it needs one.
 | `with_x11` | `True` | `ximagesink`, GL on X11/GLX | libX11, libX11-xcb, libxcb, libXext from the system |
 | `with_gl` | `True` | gst-gl (`glimagesink`, ...), CUDA ↔ GL interop | EGL, GL, GLES from the system (libglvnd) |
 | `with_nvcodec` | `True` | `nvh264enc`, `nvh265enc`, `nvh264dec`, ..., `cudaupload`, `cudaconvert` | nothing at build time |
+| `nvcodec_cuda_precompile` | `False` | CUDA kernels for `cudaconvert`, `cudascale`, ... as PTX, so the target needs no `libnvrtc.so` | `nvcc` on the build machine |
+| `nvcodec_nvcc_arch` | `compute_75` | oldest GPU the PTX runs on (with `nvcodec_cuda_precompile`) | |
 | `with_v4l2` | `True` | `v4l2src`, V4L2 encoders/decoders | kernel headers |
 | `with_libav` | `False` | gst-libav: `avdec_h264`, `avdec_aac`, `avenc_mpeg4`, `avdemux_*`, ... | the local `ffmpeg` recipe (see [FFmpeg](#ffmpeg-ffmpeg)) |
 
@@ -255,6 +257,17 @@ some countries.
 **nvcodec** needs no CUDA SDK. It loads `libcuda.so` and `libnvidia-encode.so`
 at runtime, and its encoders and decoders register only when the NVIDIA driver
 provides those libraries. `gst-inspect-1.0 nvcodec` shows what registered.
+
+The CUDA filters (`cudaconvert`, `cudascale`, `cudaconvertscale`,
+`cudacompositor`) run CUDA kernels, which upstream compiles at runtime with NVRTC.
+Without `libnvrtc.so` (CUDA toolkit) on the target they don't register, and
+`gst-inspect-1.0 nvcodec` says so. `-o "gst-plugins/*:nvcodec_cuda_precompile=True"`
+compiles the kernels with `nvcc` at build time instead. The recipe finds `nvcc` on
+`PATH`, in `$CUDA_PATH/bin`, `/usr/local/cuda/bin` or `/opt/cuda/bin`. The driver
+JIT-compiles the PTX, so the target's driver must support the CUDA version that
+built it: `nvidia-smi`'s "CUDA Version" at least `nvcc --version`. CUDA 13's
+`nvcc` can't target anything older than Turing, hence `compute_75` (upstream's
+default, `compute_52`, fails with it).
 
 **Consumers:** `find_package(GStreamer)` gives one target per library, named after
 its pkg-config module: `GStreamer::gstreamer`, `GStreamer::app`, `GStreamer::video`,

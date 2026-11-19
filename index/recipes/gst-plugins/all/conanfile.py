@@ -1,6 +1,8 @@
 import glob
 import os
 import re
+import shutil
+import sys
 
 from conan import ConanFile
 from conan.errors import ConanException, ConanInvalidConfiguration
@@ -84,6 +86,22 @@ class GstPluginsConan(ConanFile):
     and the elements only register when the driver provides them. With with_gl, the
     CUDA library gets GL interop, which links the GL (and X11) libraries.
 
+    cudaconvert, cudascale, cudaconvertscale and cudacompositor run CUDA kernels.
+    By default they are compiled at runtime with NVRTC, and the elements are not
+    registered when libnvrtc.so (CUDA toolkit) is missing on the target.
+    nvcodec_cuda_precompile=True compiles the kernels to PTX at build time instead,
+    and the target needs no CUDA toolkit. nvcc comes from the cuda_nvcc tool
+    requirement when the build profile sets the custom `cuda` setting (cuda=13.3 ->
+    cuda_nvcc/[~13.3]), with the CUDA headers (cuda_runtime.h, ...) from
+    cuda-toolkit/[~13.3]; otherwise from the build machine (PATH, $CUDA_PATH/bin,
+    /usr/local/cuda/bin or /opt/cuda/bin). The driver JIT-compiles
+    the PTX, and refuses PTX newer than it knows: nvcc 13.3 writes PTX ISA 9.3,
+    which a 13.2 driver rejects. nvcodec_ptx_isa (default 8.0 = CUDA 12.0) caps the
+    ISA version nvcc writes, so any driver from 12.0 on loads the kernels; they use
+    only basic instructions. "None" keeps nvcc's version. nvcodec_nvcc_arch is the
+    lowest GPU generation the PTX runs on: compute_75 (Turing) is the oldest CUDA 13
+    can target.
+
     with_libav adds gst-libav (avdec_h264, avenc_mpeg4, avdemux_*, ...) on the local
     ffmpeg recipe (index/recipes/ffmpeg): LGPL only, no system or external codec
     libraries. Off by default: FFmpeg is a large build, and its H.264/HEVC/AAC codecs
@@ -107,6 +125,9 @@ class GstPluginsConan(ConanFile):
         "with_nvcodec": [True, False],
         "with_v4l2": [True, False],
         "with_libav": [True, False],
+        "nvcodec_cuda_precompile": [True, False],
+        "nvcodec_nvcc_arch": ["ANY"],
+        "nvcodec_ptx_isa": [None, "ANY"],
     }
     default_options = {  # noqa: RUF012
         "with_x11": True,
@@ -114,9 +135,21 @@ class GstPluginsConan(ConanFile):
         "with_nvcodec": True,
         "with_v4l2": True,
         "with_libav": False,
+        "nvcodec_cuda_precompile": False,
+        "nvcodec_nvcc_arch": "compute_75",
+        "nvcodec_ptx_isa": "8.0",
         "glib/*:shared": True,
         "ffmpeg/*:shared": True,
     }
+
+    def configure(self):
+        if not self.options.with_nvcodec:
+            self.options.rm_safe("nvcodec_cuda_precompile")
+            self.options.rm_safe("nvcodec_nvcc_arch")
+            self.options.rm_safe("nvcodec_ptx_isa")
+        elif not self.options.nvcodec_cuda_precompile:
+            self.options.rm_safe("nvcodec_nvcc_arch")
+            self.options.rm_safe("nvcodec_ptx_isa")
 
     def layout(self):
         basic_layout(self, src_folder="src")
@@ -126,6 +159,19 @@ class GstPluginsConan(ConanFile):
         # include and link GLib themselves.
         self.requires("glib/[>=2.76 <3]", transitive_headers=True, transitive_libs=True)
         self.requires("zlib/[>=1.2.11 <2]")
+        cuda = self._cuda_line
+        if cuda:
+            # Headers only, for nvcc: the split cuda_nvcc package has no
+            # include/, and every .cu gets an implicit #include <cuda_runtime.h>.
+            # Not linked, not needed at runtime, not passed on to consumers.
+            self.requires(
+                f"cuda-toolkit/[~{cuda}]",
+                headers=True,
+                libs=False,
+                run=False,
+                visible=False,
+                package_id_mode="minor_mode",
+            )
         if self.options.with_libav:
             self.requires("ffmpeg/[>=9.0 <10]")  # index/recipes/ffmpeg
 
@@ -135,6 +181,21 @@ class GstPluginsConan(ConanFile):
         self.tool_requires("flex/2.6.4")  # gst-launch pipeline parser
         self.tool_requires("bison/[>=3.7 <4]")
         self.tool_requires("glib/<host_version>")  # glib-mkenums, glib-genmarshal
+        if self.options.get_safe("nvcodec_cuda_precompile"):
+            # The custom `cuda` setting (settings_user.yml) of the build profile picks
+            # the nvcc. The recipe doesn't declare it, so it isn't in the package id:
+            # minor_mode puts the CUDA line (13.3, 13.4, ...) there instead, since the
+            # PTX it produces needs a driver that supports that line.
+            cuda = self._cuda_line
+            if cuda:
+                self.tool_requires(f"cuda_nvcc/[~{cuda}]", package_id_mode="minor_mode")
+
+    @property
+    def _cuda_line(self):
+        """The custom `cuda` setting when precompiling with Conan's CUDA, else None."""
+        if not self.options.get_safe("nvcodec_cuda_precompile"):
+            return None
+        return self.settings_build.get_safe("cuda")
 
     def validate(self):
         if self.settings.os != "Linux":
@@ -186,6 +247,13 @@ class GstPluginsConan(ConanFile):
             # API or DeepStream headers are installed on the build machine, and on
             # Tegra that also compiles out the NVENC/NVDEC elements.
             opts["gst-plugins-bad"]["nvcodec"] = "enabled"
+            if self.options.nvcodec_cuda_precompile:
+                opts["gst-plugins-bad"].update(
+                    {
+                        "nvcodec-cuda-precompile": "enabled",
+                        "nvcodec-nvcc-arch": str(self.options.nvcodec_nvcc_arch),
+                    }
+                )
         return opts
 
     def generate(self):
@@ -202,6 +270,8 @@ class GstPluginsConan(ConanFile):
         # the allowed system ones copied there.
         tc.properties["pkg_config_libdir"] = [self.generators_folder]
         self._copy_system_pc_files(tc)
+        if self.options.get_safe("nvcodec_cuda_precompile"):
+            tc.binaries["nvcc"] = self._write_nvcc_wrapper()
         tc.generate()
 
     def _copy_system_pc_files(self, tc):
@@ -252,6 +322,71 @@ class GstPluginsConan(ConanFile):
             # libX11.so needs libxcb.so etc.: let ld find them when linking programs.
             for d in multiarch + [d.replace("/usr/lib/", "/lib/") for d in multiarch]:
                 tc.extra_ldflags.append(f"-Wl,-rpath-link,{d}")
+
+    def _find_nvcc(self):
+        """nvcc from the cuda_nvcc tool requirement, else from the build machine."""
+        if "cuda_nvcc" in self.dependencies.build:
+            folder = self.dependencies.build["cuda_nvcc"].package_folder
+            return os.path.join(folder, "bin", "nvcc")
+        candidates = [shutil.which("nvcc")] + [
+            os.path.join(d, "nvcc")
+            for d in [
+                os.path.join(os.environ[var], "bin")
+                for var in ("CUDA_PATH", "CUDA_HOME")
+                if os.environ.get(var)
+            ]
+            + ["/usr/local/cuda/bin", "/opt/cuda/bin"]
+        ]
+        for nvcc in candidates:
+            if nvcc and os.path.isfile(nvcc):
+                return nvcc
+        raise ConanException(
+            "nvcodec_cuda_precompile=True needs nvcc: set cuda=<version> in the "
+            "build profile (cuda_nvcc tool requirement), put nvcc on PATH or set "
+            "CUDA_PATH"
+        )
+
+    def _write_nvcc_wrapper(self):
+        """Meson's nvcc: the real one, plus include dirs and the PTX ISA cap.
+
+        The kernels are meson custom targets, which take no include directories:
+        a split cuda_nvcc has no include/, so cuda-toolkit's headers are added
+        here. Lowering the PTX .version line is safe because ptxas validates the
+        instructions against it; nvcc only ever writes its own newest version.
+        """
+        nvcc = self._find_nvcc()
+        extra = []
+        if "cuda-toolkit" in self.dependencies.host:
+            folder = self.dependencies.host["cuda-toolkit"].package_folder
+            extra.append("-I" + os.path.join(folder, "include"))
+        isa = self.options.get_safe("nvcodec_ptx_isa")
+        isa = str(isa) if isa else None
+        if isa and not re.fullmatch(r"\d+\.\d+", isa):
+            raise ConanException(f"nvcodec_ptx_isa must look like 8.0, not {isa!r}")
+        self.output.info(f"nvcc: {nvcc}, PTX ISA cap: {isa or 'none'}")
+        wrapper = os.path.join(self.generators_folder, "nvcc")
+        save(
+            self,
+            wrapper,
+            f"""#!{sys.executable}
+import re, subprocess, sys
+
+NVCC, EXTRA, ISA = {nvcc!r}, {extra!r}, {isa!r}
+args = sys.argv[1:]
+ret = subprocess.call([NVCC, *args, *EXTRA])
+out = args[args.index("-o") + 1] if "-o" in args else ""
+if ret == 0 and ISA and out.endswith(".ptx"):
+    with open(out) as f:
+        text = f.read()
+    m = re.search(r"^\\.version (\\d+)\\.(\\d+)", text, re.M)
+    if m and (int(m[1]), int(m[2])) > tuple(map(int, ISA.split("."))):
+        with open(out, "w") as f:
+            f.write(text[: m.start()] + ".version " + ISA + text[m.end() :])
+sys.exit(ret)
+""",
+        )
+        os.chmod(wrapper, 0o755)
+        return wrapper
 
     def build(self):
         meson = Meson(self)
