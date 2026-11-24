@@ -10,7 +10,7 @@ Example Conan 2 configuration repo for testing `conan config install`.
 | `global.conf` | Global conf (default profiles, Ninja generator, parallel downloads) |
 | `remotes.json` | Remotes: `conancenter` + a disabled placeholder internal remote |
 | `settings_user.yml` | Adds `os.Linux.distro` sub-setting |
-| `profiles/` | `base`, `linux-gcc-release`, `linux-gcc-debug`, `linux-clang-release`, `windows-msvc-release`, `windows-x64-clangcl` (cross from Linux, see below), `jetson-orin` (cross for Jetson, see [GStreamer](#gstreamer-gst-plugins)) |
+| `profiles/` | `base`, `linux-gcc-release`, `linux-gcc-debug`, `linux-clang-release`, `linux-gcc-release-cuda12.6`, `linux-gcc-release-cuda13.3` (with Conan's CUDA, see [GStreamer](#gstreamer-gst-plugins)), `windows-msvc-release`, `windows-x64-clangcl` (cross from Linux, see below), `jetson-orin` (cross for Jetson, see [GStreamer](#gstreamer-gst-plugins)) |
 | `index/recipes/` | Recipes for the Windows cross toolchain (`xwin`, `msvc-sysroot`, `llvm`, `clang-cl-cross`, `wine`), `libxml2` (2.15.x, Linux + Windows), `gst-plugins` (GStreamer 1.28.9 + gst-rtsp-server, Linux) `ffmpeg` (9.0.2, LGPL only, Linux) and `dav1d` (1.5.4, AV1 decoder, Linux), served as the `conan_config` remote |
 | `extensions/commands/recipes/cmd_index.py` | Adds `index/` as the `conan_config` local-recipes-index remote before every conan command + `conan recipes:index` |
 | `extensions/commands/wine/cmd_run.py` | `conan wine:run app.exe [args]`: runs a Windows program with the `wine` package (Linux) |
@@ -224,7 +224,8 @@ its Meson option to `PLUGINS`, plus a requirement if it needs one.
 | `with_x11` | `True` | `ximagesink`, GL on X11/GLX | libX11, libX11-xcb, libxcb, libXext from the system |
 | `with_gl` | `True` | gst-gl (`glimagesink`, ...), CUDA ↔ GL interop | EGL, GL, GLES from the system (libglvnd) |
 | `with_nvcodec` | `True` | `nvh264enc`, `nvh265enc`, `nvh264dec`, ..., `cudaupload`, `cudaconvert` | nothing at build time |
-| `nvcodec_cuda_precompile` | `False` | CUDA kernels for `cudaconvert`, `cudascale`, ... as PTX, so the target needs no `libnvrtc.so` | `nvcc` on the build machine |
+| `with_nvrtc` | `True` | bundles `libnvrtc` for `cudaconvert`, `cudascale`, ... (only with the `cuda` setting) | `cuda-toolkit/[~<cuda>]` |
+| `nvcodec_cuda_precompile` | `False` | CUDA kernels for `cudaconvert`, `cudascale`, ... as PTX at build time | `nvcc` (`cuda_nvcc/[~<cuda>]` or the build machine's) |
 | `nvcodec_nvcc_arch` | `compute_75` | oldest GPU the PTX runs on (with `nvcodec_cuda_precompile`) | |
 | `with_v4l2` | `True` | `v4l2src`, V4L2 encoders/decoders | kernel headers |
 | `with_libav` | `False` | gst-libav: `avdec_h264`, `avdec_aac`, `avenc_mpeg4`, `avdemux_*`, ... | the local `ffmpeg` recipe (see [FFmpeg](#ffmpeg-ffmpeg)) |
@@ -260,14 +261,30 @@ provides those libraries. `gst-inspect-1.0 nvcodec` shows what registered.
 
 The CUDA filters (`cudaconvert`, `cudascale`, `cudaconvertscale`,
 `cudacompositor`) run CUDA kernels, which upstream compiles at runtime with NVRTC.
-Without `libnvrtc.so` (CUDA toolkit) on the target they don't register, and
-`gst-inspect-1.0 nvcodec` says so. `-o "gst-plugins/*:nvcodec_cuda_precompile=True"`
-compiles the kernels with `nvcc` at build time instead. The recipe finds `nvcc` on
-`PATH`, in `$CUDA_PATH/bin`, `/usr/local/cuda/bin` or `/opt/cuda/bin`. The driver
-JIT-compiles the PTX, so the target's driver must support the CUDA version that
-built it: `nvidia-smi`'s "CUDA Version" at least `nvcc --version`. CUDA 13's
-`nvcc` can't target anything older than Turing, hence `compute_75` (upstream's
-default, `compute_52`, fails with it).
+Without NVRTC they don't register, and `gst-inspect-1.0 nvcodec` says so.
+
+Build with one of the CUDA profiles, `linux-gcc-release-cuda12.6` or
+`linux-gcc-release-cuda13.3`. They set the custom `cuda` setting
+(`settings_user.yml`), and the recipe copies `libnvrtc.so.N` and
+`libnvrtc-builtins.so.N.M` from `cuda-toolkit/[~12.6]` or `[~13.3]` into its own
+`lib`. The run environment (`conanrun.sh`) sets `GST_CUDA_NVRTC_LIBNAME` to it,
+so the target needs no CUDA toolkit. That adds about 150 MB to the package.
+
+NVRTC compiles the kernels to a cubin for the GPU it runs on, so the driver has
+no PTX to JIT. CUDA's minor version compatibility then applies: NVRTC 13.3 works
+with any 13.x driver (13.2 included), and NVRTC 12.6 with any driver from 12.0
+on. NVRTC 12.6 doesn't know Blackwell (`sm_100`/`sm_120`, from 12.8 on).
+Without the `cuda` setting, GStreamer loads `libnvrtc.so` from the system, as
+before; `-o "gst-plugins/*:with_nvrtc=False"` does the same with it.
+
+`-o "gst-plugins/*:nvcodec_cuda_precompile=True"` compiles the kernels to PTX
+with `nvcc` at build time instead. With the `cuda` setting, `nvcc` comes from
+`cuda_nvcc/[~<cuda>]`; otherwise the recipe looks on `PATH`, in
+`$CUDA_PATH/bin`, `/usr/local/cuda/bin` or `/opt/cuda/bin`. The driver
+JIT-compiles the PTX, so it must support the PTX version: `nvcodec_ptx_isa`
+(default 8.0) caps it. If the driver still rejects the PTX, the elements fall
+back to NVRTC. CUDA 13's `nvcc` can't target anything older than Turing, hence
+`compute_75` (upstream's default, `compute_52`, fails with it).
 
 **Consumers:** `find_package(GStreamer)` gives one target per library, named after
 its pkg-config module: `GStreamer::gstreamer`, `GStreamer::app`, `GStreamer::video`,

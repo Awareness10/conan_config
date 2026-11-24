@@ -7,3 +7,6 @@ os:
 compiler:
   clang:
     version: ["23"]
+# CUDA line of Conan's CUDA packages (cuda-toolkit, cuda_nvcc), e.g. 12.6 or 13.3.
+# gst-plugins takes NVRTC (and nvcc) from it. See profiles/*-cuda*.
+cuda: [null, ANY]

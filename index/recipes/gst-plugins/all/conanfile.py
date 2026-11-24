@@ -86,15 +86,23 @@ class GstPluginsConan(ConanFile):
     and the elements only register when the driver provides them. With with_gl, the
     CUDA library gets GL interop, which links the GL (and X11) libraries.
 
-    cudaconvert, cudascale, cudaconvertscale and cudacompositor run CUDA kernels.
-    By default they are compiled at runtime with NVRTC, and the elements are not
-    registered when libnvrtc.so (CUDA toolkit) is missing on the target.
-    nvcodec_cuda_precompile=True compiles the kernels to PTX at build time instead,
-    and the target needs no CUDA toolkit. nvcc comes from the cuda_nvcc tool
-    requirement when the build profile sets the custom `cuda` setting (cuda=13.3 ->
-    cuda_nvcc/[~13.3]), with the CUDA headers (cuda_runtime.h, ...) from
-    cuda-toolkit/[~13.3]; otherwise from the build machine (PATH, $CUDA_PATH/bin,
-    /usr/local/cuda/bin or /opt/cuda/bin). The driver JIT-compiles
+    cudaconvert, cudascale, cudaconvertscale and cudacompositor run CUDA kernels,
+    compiled at runtime with NVRTC. The elements are not registered when NVRTC
+    can't be loaded. With the custom `cuda` setting in the host profile (cuda=13.3,
+    settings_user.yml), with_nvrtc=True (default) copies libnvrtc and
+    libnvrtc-builtins from cuda-toolkit/[~13.3] into this package's lib folder and
+    points GStreamer at them (GST_CUDA_NVRTC_LIBNAME in the run environment), so the
+    target needs no CUDA toolkit. NVRTC compiles the kernels to a cubin for the GPU
+    it runs on: no PTX for the driver to JIT, so a 13.3 NVRTC works with any 13.x
+    driver (CUDA minor version compatibility), and a 12.6 NVRTC with any driver from
+    12.0 on. Without the setting, GStreamer loads libnvrtc.so from the system.
+
+    nvcodec_cuda_precompile=True compiles the kernels to PTX at build time instead.
+    nvcc comes from the cuda_nvcc tool requirement when the host profile sets the
+    `cuda` setting (cuda=13.3 -> cuda_nvcc/[~13.3]), with the CUDA headers
+    (cuda_runtime.h, ...) from cuda-toolkit/[~13.3]; otherwise from the build
+    machine (PATH, $CUDA_PATH/bin, /usr/local/cuda/bin or /opt/cuda/bin). If the
+    driver rejects the PTX, the elements fall back to NVRTC. The driver JIT-compiles
     the PTX, and refuses PTX newer than it knows: nvcc 13.3 writes PTX ISA 9.3,
     which a 13.2 driver rejects. nvcodec_ptx_isa (default 8.0 = CUDA 12.0) caps the
     ISA version nvcc writes, so any driver from 12.0 on loads the kernels; they use
@@ -118,11 +126,13 @@ class GstPluginsConan(ConanFile):
     topics = ("gstreamer", "multimedia", "video", "audio", "streaming", "rtsp")
     # Plugins are always shared modules, and GLib's type system needs one shared GLib.
     package_type = "shared-library"
-    settings = "os", "arch", "compiler", "build_type"
+    # cuda: custom setting (settings_user.yml), the CUDA line of NVRTC/nvcc.
+    settings = "os", "arch", "compiler", "build_type", "cuda"
     options = {  # noqa: RUF012 - Conan reads these class attributes
         "with_x11": [True, False],
         "with_gl": [True, False],
         "with_nvcodec": [True, False],
+        "with_nvrtc": [True, False],
         "with_v4l2": [True, False],
         "with_libav": [True, False],
         "nvcodec_cuda_precompile": [True, False],
@@ -133,6 +143,7 @@ class GstPluginsConan(ConanFile):
         "with_x11": True,
         "with_gl": True,
         "with_nvcodec": True,
+        "with_nvrtc": True,
         "with_v4l2": True,
         "with_libav": False,
         "nvcodec_cuda_precompile": False,
@@ -142,8 +153,14 @@ class GstPluginsConan(ConanFile):
         "ffmpeg/*:shared": True,
     }
 
+    def config_options(self):
+        if not self.settings.get_safe("cuda"):
+            self.options.rm_safe("with_nvrtc")  # nothing to take NVRTC from
+
     def configure(self):
         if not self.options.with_nvcodec:
+            self.settings.rm_safe("cuda")
+            self.options.rm_safe("with_nvrtc")
             self.options.rm_safe("nvcodec_cuda_precompile")
             self.options.rm_safe("nvcodec_nvcc_arch")
             self.options.rm_safe("nvcodec_ptx_isa")
@@ -159,18 +176,19 @@ class GstPluginsConan(ConanFile):
         # include and link GLib themselves.
         self.requires("glib/[>=2.76 <3]", transitive_headers=True, transitive_libs=True)
         self.requires("zlib/[>=1.2.11 <2]")
-        cuda = self._cuda_line
-        if cuda:
-            # Headers only, for nvcc: the split cuda_nvcc package has no
-            # include/, and every .cu gets an implicit #include <cuda_runtime.h>.
-            # Not linked, not needed at runtime, not passed on to consumers.
+        cuda = self.settings.get_safe("cuda")
+        precompile = bool(self.options.get_safe("nvcodec_cuda_precompile"))
+        if cuda and (precompile or self._bundle_nvrtc):
+            # Headers for nvcc: the split cuda_nvcc package has no include/, and
+            # every .cu gets an implicit #include <cuda_runtime.h>. libnvrtc is
+            # copied into this package (package()). Never linked, and not passed on
+            # to consumers.
             self.requires(
                 f"cuda-toolkit/[~{cuda}]",
-                headers=True,
+                headers=precompile,
                 libs=False,
                 run=False,
                 visible=False,
-                package_id_mode="minor_mode",
             )
         if self.options.with_libav:
             self.requires("ffmpeg/[>=9.0 <10]")  # index/recipes/ffmpeg
@@ -181,21 +199,16 @@ class GstPluginsConan(ConanFile):
         self.tool_requires("flex/2.6.4")  # gst-launch pipeline parser
         self.tool_requires("bison/[>=3.7 <4]")
         self.tool_requires("glib/<host_version>")  # glib-mkenums, glib-genmarshal
-        if self.options.get_safe("nvcodec_cuda_precompile"):
-            # The custom `cuda` setting (settings_user.yml) of the build profile picks
-            # the nvcc. The recipe doesn't declare it, so it isn't in the package id:
-            # minor_mode puts the CUDA line (13.3, 13.4, ...) there instead, since the
-            # PTX it produces needs a driver that supports that line.
-            cuda = self._cuda_line
-            if cuda:
-                self.tool_requires(f"cuda_nvcc/[~{cuda}]", package_id_mode="minor_mode")
+        cuda = self.settings.get_safe("cuda")
+        if cuda and self.options.get_safe("nvcodec_cuda_precompile"):
+            # The `cuda` setting (in the package id) picks the nvcc: the PTX it
+            # produces needs a driver that supports that CUDA line.
+            self.tool_requires(f"cuda_nvcc/[~{cuda}]")
 
     @property
-    def _cuda_line(self):
-        """The custom `cuda` setting when precompiling with Conan's CUDA, else None."""
-        if not self.options.get_safe("nvcodec_cuda_precompile"):
-            return None
-        return self.settings_build.get_safe("cuda")
+    def _bundle_nvrtc(self):
+        """Copy libnvrtc from cuda-toolkit into the package."""
+        return bool(self.options.get_safe("with_nvrtc"))
 
     def validate(self):
         if self.settings.os != "Linux":
@@ -403,6 +416,8 @@ sys.exit(ret)
                 os.path.join(self.package_folder, "licenses", module),
             )
         Meson(self).install()
+        if self._bundle_nvrtc:
+            self._copy_nvrtc()
         # Conan generates the CMake/pkg-config files; man pages, m4 and gdb helpers
         # aren't needed. (share/gstreamer-1.0 keeps presets and encoding profiles.)
         for sub in ("cmake", "man", "aclocal", "gdb", "bash-completion"):
@@ -415,6 +430,46 @@ sys.exit(ret)
             "gst-completion-helper",
         ):
             rm(self, helper, os.path.join(self.package_folder, "bin", "gstreamer-1.0"))
+
+    def _copy_nvrtc(self):
+        """libnvrtc.so.N and libnvrtc-builtins.so.N.M (with their symlinks) to lib/.
+
+        Only the versioned names: nothing links NVRTC, GStreamer dlopens it.
+        """
+        toolkit = self.dependencies.host["cuda-toolkit"]
+        found = sorted(
+            glob.glob(
+                os.path.join(toolkit.package_folder, "**", "libnvrtc.so.*"),
+                recursive=True,
+            )
+        )
+        if not found:
+            raise ConanException(
+                f"with_nvrtc: no libnvrtc.so.* in {toolkit.ref} "
+                f"({toolkit.package_folder}). Set "
+                '-o "gst-plugins/*:with_nvrtc=False" to use the system NVRTC'
+            )
+        src = os.path.dirname(found[0])
+        dst = os.path.join(self.package_folder, "lib")
+        for pattern in ("libnvrtc.so.*", "libnvrtc-builtins.so.*"):
+            for path in sorted(glob.glob(os.path.join(src, pattern))):
+                target = os.path.join(dst, os.path.basename(path))
+                if os.path.islink(path):
+                    os.symlink(os.readlink(path), target)
+                else:
+                    shutil.copy2(path, target)
+        copy(
+            self,
+            "*",
+            os.path.join(toolkit.package_folder, "licenses"),
+            os.path.join(self.package_folder, "licenses", "cuda-nvrtc"),
+        )
+        self.output.info(f"NVRTC from {toolkit.ref}: {src}")
+
+    def _nvrtc_library(self):
+        """The bundled lib/libnvrtc.so.N (the SONAME), or None."""
+        names = glob.glob(os.path.join(self.package_folder, "lib", "libnvrtc.so.*"))
+        return min(names, key=len) if names else None
 
     def _gst_pkg_config_modules(self):
         """{name: (libs, includedirs, requires)} from the installed .pc files.
@@ -498,6 +553,11 @@ sys.exit(ret)
                 self.package_folder, "bin", "gstreamer-1.0", "gst-plugin-scanner"
             ),
         )
+        # The bundled NVRTC (with_nvrtc). It loads libnvrtc-builtins by name, which
+        # the run environment's LD_LIBRARY_PATH (this package's lib) finds.
+        nvrtc = self._nvrtc_library()
+        if nvrtc:
+            self.runenv_info.define_path("GST_CUDA_NVRTC_LIBNAME", nvrtc)
         # ConanCenter's glib is built with prefix "/", so GIO scans /lib/gio/modules
         # (proxy resolvers, gvfs, dconf, TLS) as soon as it touches the network or
         # a GFile. Those are the system's modules, built against the system GLib;
