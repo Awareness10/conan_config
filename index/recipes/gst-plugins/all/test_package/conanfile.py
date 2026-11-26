@@ -26,5 +26,8 @@ class TestPackageConan(ConanFile):
             return
         options = self.dependencies[self.tested_reference_str].options
         test = os.path.join(self.cpp.build.bindir, "test_package")
-        self.run(f"{test} {options.with_nvcodec} {options.with_libav}", env="conanrun")
+        self.run(
+            f"{test} {options.with_nvcodec} {options.with_libav} {options.with_vpx}",
+            env="conanrun",
+        )
         self.run("gst-inspect-1.0 --version", env="conanrun")

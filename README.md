@@ -225,9 +225,8 @@ its Meson option to `PLUGINS`, plus a requirement if it needs one.
 | `with_gl` | `True` | gst-gl (`glimagesink`, ...), CUDA ↔ GL interop | EGL, GL, GLES from the system (libglvnd) |
 | `with_nvcodec` | `True` | `nvh264enc`, `nvh265enc`, `nvh264dec`, ..., `cudaupload`, `cudaconvert` | nothing at build time |
 | `with_nvrtc` | `True` | bundles `libnvrtc` for `cudaconvert`, `cudascale`, ... (only with the `cuda` setting) | `cuda-toolkit/[~<cuda>]` |
-| `nvcodec_cuda_precompile` | `False` | CUDA kernels for `cudaconvert`, `cudascale`, ... as PTX at build time | `nvcc` (`cuda_nvcc/[~<cuda>]` or the build machine's) |
-| `nvcodec_nvcc_arch` | `compute_75` | oldest GPU the PTX runs on (with `nvcodec_cuda_precompile`) | |
 | `with_v4l2` | `True` | `v4l2src`, V4L2 encoders/decoders | kernel headers |
+| `with_vpx` | `True` | `vp8enc`, `vp8dec`, `vp9enc`, `vp9dec` (gst-plugins-good `vpx`) | ConanCenter's `libvpx` |
 | `with_libav` | `False` | gst-libav: `avdec_h264`, `avdec_aac`, `avenc_mpeg4`, `avdemux_*`, ... | the local `ffmpeg` recipe (see [FFmpeg](#ffmpeg-ffmpeg)) |
 
 GLib and zlib come from ConanCenter. GLib has to be shared (`glib/*:shared=True`
@@ -276,15 +275,6 @@ with any 13.x driver (13.2 included), and NVRTC 12.6 with any driver from 12.0
 on. NVRTC 12.6 doesn't know Blackwell (`sm_100`/`sm_120`, from 12.8 on).
 Without the `cuda` setting, GStreamer loads `libnvrtc.so` from the system, as
 before; `-o "gst-plugins/*:with_nvrtc=False"` does the same with it.
-
-`-o "gst-plugins/*:nvcodec_cuda_precompile=True"` compiles the kernels to PTX
-with `nvcc` at build time instead. With the `cuda` setting, `nvcc` comes from
-`cuda_nvcc/[~<cuda>]`; otherwise the recipe looks on `PATH`, in
-`$CUDA_PATH/bin`, `/usr/local/cuda/bin` or `/opt/cuda/bin`. The driver
-JIT-compiles the PTX, so it must support the PTX version: `nvcodec_ptx_isa`
-(default 8.0) caps it. If the driver still rejects the PTX, the elements fall
-back to NVRTC. CUDA 13's `nvcc` can't target anything older than Turing, hence
-`compute_75` (upstream's default, `compute_52`, fails with it).
 
 **Consumers:** `find_package(GStreamer)` gives one target per library, named after
 its pkg-config module: `GStreamer::gstreamer`, `GStreamer::app`, `GStreamer::video`,

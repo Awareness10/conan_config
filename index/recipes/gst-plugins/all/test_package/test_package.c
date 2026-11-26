@@ -83,8 +83,8 @@ static int run_pipeline(const char *desc) {
 
 /* Runs a pipeline through elements from base and good, pulls the result
  * through appsink, checks elements from bad, streams over RTSP with gst-rtsp-server,
- * round-trips through FFmpeg with gst-libav (argv[2]), and reports what the nvcodec
- * plugin registered (argv[1]). */
+ * round-trips through FFmpeg with gst-libav (argv[2]) and through VP8/VP9 with libvpx
+ * (argv[3]), and reports what the nvcodec plugin registered (argv[1]). */
 int main(int argc, char **argv) {
     gst_init(NULL, NULL);
     printf("%s\n", gst_version_string());
@@ -117,6 +117,22 @@ int main(int argc, char **argv) {
         printf("libav round trip: %d frames\n", frames);
         if (frames != 10)
             ok = 0;
+    }
+
+    if (argc > 3 && strcmp(argv[3], "True") == 0) {
+        /* vpx (good): each round trip uses an encoder and a decoder. */
+        const char *codecs[][2] = {{"vp8enc", "vp8dec"}, {"vp9enc", "vp9dec"}};
+        for (size_t i = 0; i < 2; i++) {
+            gchar *desc = g_strdup_printf("videotestsrc num-buffers=10 "
+                                          "! video/x-raw,width=64,height=48,format=I420 "
+                                          "! %s deadline=1 ! %s ! appsink name=sink",
+                                          codecs[i][0], codecs[i][1]);
+            int frames = run_pipeline(desc);
+            g_free(desc);
+            printf("%s round trip: %d frames\n", codecs[i][0], frames);
+            if (frames != 10)
+                ok = 0;
+        }
     }
 
     if (argc > 1 && strcmp(argv[1], "True") == 0) {
