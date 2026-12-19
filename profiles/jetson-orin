@@ -13,7 +13,8 @@
 # add -o "gst-plugins/*:with_x11=False" (and with_gl=False).
 {% set toolchain = os.getenv("JETSON_TOOLCHAIN", "/opt/toolchains/aarch64-gcc11") %}
 {% set sysroot = os.getenv("JETSON_SYSROOT", "/opt/l4t/rootfs") %}
-{% set prefix = toolchain + "/bin/" + os.getenv("JETSON_CROSS_PREFIX", "aarch64-linux-gnu-") %}
+{% set cross_prefix = os.getenv("JETSON_CROSS_PREFIX", "aarch64-linux-gnu-") %}
+{% set prefix = toolchain + "/bin/" + cross_prefix %}
 include(base)
 
 [settings]
@@ -35,6 +36,8 @@ STRIP={{ prefix }}strip
 OBJCOPY={{ prefix }}objcopy
 
 [conf]
+# Autotools --host follows the tool prefix (aarch64-buildroot-linux-gnu for Bootlin)
+tools.gnu:host_triplet={{ cross_prefix[:-1] }}
 tools.build:sysroot={{ sysroot }}
 tools.build:compiler_executables={"c": "{{ prefix }}gcc", "cpp": "{{ prefix }}g++"}
 # Ubuntu keeps libraries and some headers in multiarch folders (aarch64-linux-gnu).

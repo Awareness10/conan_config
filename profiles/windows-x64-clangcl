@@ -29,4 +29,6 @@ ninja/[>=1.12 <2]
 
 [conf]
 tools.cmake.cmaketoolchain:generator=Ninja
+# clang-cl's own triple; Conan would compute x86_64-unknown-windows
+tools.gnu:host_triplet=x86_64-pc-windows-msvc
 tools.build:skip_test=False
