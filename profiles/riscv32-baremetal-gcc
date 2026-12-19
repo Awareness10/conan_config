@@ -1,0 +1,48 @@
+# Bare-metal RV32 (no OS, no libc) with the GNU toolchain. Arch's riscv64-elf-gcc is
+# multilib: it builds RV32 code too when given -march=rv32... -mabi=ilp32.
+# Programs run under QEMU's "virt" machine via CMAKE_CROSSCOMPILING_EMULATOR.
+#
+#   conan build . -pr:h riscv32-baremetal-gcc --build=missing
+#
+# Machine needs (pacman): riscv64-elf-gcc riscv64-elf-binutils qemu-system-riscv
+# Change the ISA here: RISCV_MARCH="rv32i_zicsr" (minimal), "rv32imac_zicsr", "rv32imafc_zicsr" (+ mabi=ilp32f) ...
+{% set march  = os.getenv("RISCV_MARCH", "rv32imac_zicsr") %}
+{% set mabi   = os.getenv("RISCV_MABI",  "ilp32") %}
+{% set prefix = os.getenv("RISCV_GNU_PREFIX", "riscv64-elf-") %}
+{% set triple = "riscv32-unknown-elf" %}
+{% set archflags = "-march=" + march + " -mabi=" + mabi %}
+include(base)
+
+[settings]
+os=baremetal
+arch=riscv32
+compiler=gcc
+compiler.version=16
+# libcxx is required by Conan for gcc; C-only code ignores it
+compiler.libcxx=libstdc++11
+build_type=Debug
+
+[tool_requires]
+cmake/[>=3.27 <5]
+ninja/[>=1.12 <2]
+
+[buildenv]
+CC={{ prefix }}gcc
+CXX={{ prefix }}g++
+AR={{ prefix }}ar
+OBJCOPY={{ prefix }}objcopy
+OBJDUMP={{ prefix }}objdump
+
+[conf]
+tools.cmake.cmaketoolchain:generator=Ninja
+# Conan would compute riscv32-baremetal, which config.sub rejects (Autotools deps)
+tools.gnu:host_triplet={{ triple }}
+# RISCV_MARCH/RISCV_MABI change these flags: keep each ISA's binaries apart
+tools.info.package_id:confs=["tools.build:cflags", "tools.build:cxxflags", "tools.gnu:host_triplet"]
+tools.cmake.cmaketoolchain:system_name=Generic
+tools.cmake.cmaketoolchain:system_processor=riscv32
+tools.build:compiler_executables={"c": "{{ prefix }}gcc", "cpp": "{{ prefix }}g++", "asm": "{{ prefix }}gcc"}
+tools.build:cflags=["{{ archflags }}"]
+tools.build:cxxflags=["{{ archflags }}"]
+tools.build:exelinkflags=["{{ archflags }}"]
+tools.cmake.cmaketoolchain:extra_variables={"CMAKE_ASM_FLAGS_INIT": "{{ archflags }}", "CMAKE_TRY_COMPILE_TARGET_TYPE": "STATIC_LIBRARY", "CMAKE_CROSSCOMPILING_EMULATOR": "qemu-system-riscv32;-machine;virt;-bios;none;-nographic;-kernel"}

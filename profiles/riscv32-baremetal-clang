@@ -1,0 +1,39 @@
+# Bare-metal RV32 (no OS, no libc) with clang + ld.lld from the llvm/23.1.2 Conan
+# package. Programs run under QEMU's "virt" machine via CMAKE_CROSSCOMPILING_EMULATOR,
+# so `ctest` / `conan build` executes them like native tests.
+#
+#   conan build . -pr:h riscv32-baremetal-clang --build=missing
+#
+# Machine needs: qemu-system-riscv32 (pacman: qemu-system-riscv). Nothing else.
+# Change the ISA here: RISCV_MARCH="rv32i_zicsr" (minimal), "rv32imac_zicsr", "rv32imafc_zicsr" (+ mabi=ilp32f) ...
+{% set march = os.getenv("RISCV_MARCH", "rv32imac_zicsr") %}
+{% set mabi  = os.getenv("RISCV_MABI",  "ilp32") %}
+{% set triple = "riscv32-unknown-elf" %}
+{% set archflags = "-march=" + march + " -mabi=" + mabi %}
+include(base)
+
+[settings]
+os=baremetal
+arch=riscv32
+compiler=clang
+compiler.version=23
+build_type=Debug
+
+[tool_requires]
+llvm/23.1.2
+cmake/[>=3.27 <5]
+ninja/[>=1.12 <2]
+
+[conf]
+tools.cmake.cmaketoolchain:generator=Ninja
+# Conan would compute riscv32-baremetal, which config.sub rejects (Autotools deps)
+tools.gnu:host_triplet={{ triple }}
+# RISCV_MARCH/RISCV_MABI change these flags: keep each ISA's binaries apart
+tools.info.package_id:confs=["tools.build:cflags", "tools.build:cxxflags", "tools.gnu:host_triplet"]
+tools.cmake.cmaketoolchain:system_name=Generic
+tools.cmake.cmaketoolchain:system_processor=riscv32
+tools.build:compiler_executables={"c": "clang", "cpp": "clang++", "asm": "clang"}
+tools.build:cflags=["{{ archflags }}"]
+tools.build:cxxflags=["{{ archflags }}"]
+tools.build:exelinkflags=["{{ archflags }}", "-fuse-ld=lld"]
+tools.cmake.cmaketoolchain:extra_variables={"CMAKE_C_COMPILER_TARGET": "{{ triple }}", "CMAKE_CXX_COMPILER_TARGET": "{{ triple }}", "CMAKE_ASM_COMPILER_TARGET": "{{ triple }}", "CMAKE_ASM_FLAGS_INIT": "{{ archflags }}", "CMAKE_TRY_COMPILE_TARGET_TYPE": "STATIC_LIBRARY", "CMAKE_CROSSCOMPILING_EMULATOR": "qemu-system-riscv32;-machine;virt;-bios;none;-nographic;-kernel"}
